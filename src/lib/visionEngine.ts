@@ -24,7 +24,7 @@ const EYE_RING_INDICES = [...LEFT_EYE, ...RIGHT_EYE];
 const MOUTH_RING_INDICES = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308];
 
 export const DISTRACTOR_OBJECT_HOLD_TARGET_MS = 2000;
-export const HEAD_DOWN_HOLD_TARGET_MS = 10000; // > 10 seconds bowing head down = 1 distraction
+export const HEAD_DOWN_HOLD_TARGET_MS = 180000; // 3 minutes continuous head down during lecture/qa = distraction
 
 function dist(a: LandmarkPoint, b: LandmarkPoint): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
@@ -598,10 +598,22 @@ export function evaluateHeadDown(params: {
   tracker: HeadDownTrackerState;
   pitchDeg: number;
   pitchThreshold: number;
+  context: ClassContextId;
   now: number;
 }): { headDownTriggered: boolean; headDownHoldMs: number; isHeadDownNow: boolean } {
-  const { tracker, pitchDeg, pitchThreshold, now } = params;
+  const { tracker, pitchDeg, pitchThreshold, context, now } = params;
   const isHeadDown = pitchDeg >= pitchThreshold;
+
+  const isAllowedContext = context === 'exercise' || context === 'note_taking' || context === 'group_work';
+  if (isAllowedContext) {
+    tracker.bowedSinceMs = null;
+    tracker.latched = false;
+    return {
+      headDownTriggered: false,
+      headDownHoldMs: 0,
+      isHeadDownNow: isHeadDown,
+    };
+  }
 
   if (now < tracker.cooldownUntilMs) {
     if (!isHeadDown && now - tracker.lastBowedAtMs > 250) {
@@ -826,14 +838,17 @@ export function scoreFaceMetrics(params: {
   let alertCode: AlertType | null = null;
   let alertMessage: string | null = null;
 
+  const isAllowedContext = context === 'exercise' || context === 'note_taking' || context === 'group_work';
+  const effectiveHeadDownActive = !isAllowedContext && (headDownActive || headDownHoldMs >= HEAD_DOWN_HOLD_TARGET_MS);
+
   if (yawnActive || yawnHoldMs >= YAWN_HOLD_TARGET_MS) {
     penalty += 22;
     alertCode = 'YAWN';
     alertMessage = 'Ngáp rộng (>= 0.5s) — ghi nhận 1 lần mất tập trung.';
-  } else if (headDownActive || headDownHoldMs >= HEAD_DOWN_HOLD_TARGET_MS) {
+  } else if (effectiveHeadDownActive) {
     penalty += 26;
     alertCode = 'HEAD_DOWN';
-    alertMessage = 'Cúi đầu quá 10 giây — ghi nhận 1 lần mất tập trung.';
+    alertMessage = 'Cúi đầu quá 3 phút (khi giảng bài/hỏi đáp) — ghi nhận 1 lần mất tập trung.';
   } else if (earAvg < earMin) {
     penalty += 32;
     alertCode = 'DROWSY';

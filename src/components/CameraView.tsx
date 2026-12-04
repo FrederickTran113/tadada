@@ -1208,6 +1208,7 @@ export function CameraView({
           tracker: activeAcc.headDown,
           pitchDeg: quickPreview.pitchDeg,
           pitchThreshold: headDownThreshold,
+          context: st.classContext,
           now,
         });
 
