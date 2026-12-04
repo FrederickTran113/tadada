@@ -67,6 +67,8 @@ import {
   drawFaceOverlay,
   evaluateEyeClosure,
   evaluateHeadDown,
+  evaluateLookAway,
+  evaluateBlinkIrregularity,
   evaluateYawnHold,
   extractFaceSignature,
   findAnyMatchingStudent,
@@ -77,8 +79,12 @@ import {
   DISTRACTOR_OBJECT_HOLD_TARGET_MS,
   HEAD_DOWN_HOLD_TARGET_MS,
   YAWN_HOLD_TARGET_MS,
+  LOOK_AWAY_HOLD_TARGET_MS,
+  BLINK_CHECK_WINDOW_MS,
   type EyeClosedTrackerState,
   type HeadDownTrackerState,
+  type LookAwayTrackerState,
+  type BlinkIrregularityTrackerState,
   type LandmarkPoint,
   type PersistentSpatialTrack,
   type YawnTrackerState,
@@ -157,6 +163,8 @@ interface FaceAccumulator {
   yawn: YawnTrackerState;
   eyeClosure: EyeClosedTrackerState;
   headDown: HeadDownTrackerState;
+  lookAway: LookAwayTrackerState;
+  blinkIrregularity: BlinkIrregularityTrackerState;
   samples: { sei: number; ear: number; mar: number; bpm: number; perclos: number; dist: number; ts: number }[];
 }
 
@@ -912,6 +920,8 @@ export function CameraView({
           yawn: createYawnTracker(),
           eyeClosure: createEyeClosureTracker(),
           headDown: createHeadDownTracker(),
+          lookAway: { turnedSinceMs: null, lastTurnedAtMs: 0, latched: false, cooldownUntilMs: 0 },
+          blinkIrregularity: { unusualSinceMs: null, lastUnusualAtMs: 0, latched: false, cooldownUntilMs: 0 },
           samples: [],
         });
 
@@ -1208,6 +1218,13 @@ export function CameraView({
           now,
         });
 
+        const isTurnedAway = Math.abs(quickPreview.yawDeg) > 22 || quickPreview.pitchDeg < -16;
+        const lookAwayEval = evaluateLookAway({
+          tracker: activeAcc.lookAway,
+          isTurned: isTurnedAway,
+          now,
+        });
+
         activeAcc.totalFrames += 1;
         const closed = quickPreview.earAvg < 0.235;
         if (closed) activeAcc.closedFrames += 1;
@@ -1216,6 +1233,13 @@ export function CameraView({
 
         const perclos = activeAcc.closedFrames / Math.max(1, activeAcc.totalFrames);
         const bpm = Math.min(45, Math.max(4, Math.round(activeAcc.blinkCount / elapsedMin)));
+
+        const isBlinkUnusual = perclos > (matchedStudent?.habitBaseline?.thrPerclos ?? 0.14) || bpm < 6 || bpm > 38;
+        const blinkIrregEval = evaluateBlinkIrregularity({
+          tracker: activeAcc.blinkIrregularity,
+          isIrregular: isBlinkUnusual,
+          now,
+        });
 
         const activeStudyObjectsInFrame = detectedObjects
           .filter((o) => !o.isDistractor && o.category !== 'person')
@@ -1263,6 +1287,18 @@ export function CameraView({
         // Continuous eye closure >= 2.0s fires IMMEDIATELY
         if (eyeClosureEval.drowsyTriggered && scored.calibrated) {
           recordDistractionEpisode('DROWSY', 'Nhắm mắt liên tục >= 2.0 giây — buồn ngủ', scored.sei);
+          activeAcc.distractActive = true;
+        }
+
+        // Look away >= 2.0s fires 1 episode
+        if (lookAwayEval.lookAwayTriggered && scored.calibrated) {
+          recordDistractionEpisode('LOOK_AWAY', 'Quay mặt đi hướng khác quá 2.0 giây — mất tập trung', scored.sei);
+          activeAcc.distractActive = true;
+        }
+
+        // Blink / PERCLOS frequency irregularity over 3.0s fires 1 episode
+        if (blinkIrregEval.irregularityTriggered && scored.calibrated) {
+          recordDistractionEpisode('PERCLOS_HIGH', 'Tần suất chớp mắt bất thường trong 3.0 giây — mất tập trung', scored.sei);
           activeAcc.distractActive = true;
         }
 

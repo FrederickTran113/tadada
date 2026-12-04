@@ -647,6 +647,106 @@ export function evaluateHeadDown(params: {
   };
 }
 
+export const LOOK_AWAY_HOLD_TARGET_MS = 45000; // 45 seconds continuous head turn = look away distraction
+export interface LookAwayTrackerState {
+  turnedSinceMs: number | null;
+  lastTurnedAtMs: number;
+  latched: boolean;
+  cooldownUntilMs: number;
+}
+
+export function evaluateLookAway(params: {
+  tracker: LookAwayTrackerState;
+  isTurned: boolean;
+  now: number;
+}): { lookAwayTriggered: boolean; lookAwayHoldMs: number; isTurnedNow: boolean } {
+  const { tracker, isTurned, now } = params;
+  if (now < tracker.cooldownUntilMs) {
+    if (!isTurned && now - tracker.lastTurnedAtMs > 250) {
+      tracker.turnedSinceMs = null;
+      tracker.latched = false;
+    }
+    return { lookAwayTriggered: false, lookAwayHoldMs: 0, isTurnedNow: isTurned };
+  }
+
+  let lookAwayTriggered = false;
+  let lookAwayHoldMs = 0;
+
+  if (isTurned) {
+    if (tracker.turnedSinceMs === null) {
+      tracker.turnedSinceMs = now;
+    }
+    tracker.lastTurnedAtMs = now;
+    lookAwayHoldMs = Math.min(LOOK_AWAY_HOLD_TARGET_MS, Math.round(now - tracker.turnedSinceMs));
+
+    if (now - tracker.turnedSinceMs >= LOOK_AWAY_HOLD_TARGET_MS && !tracker.latched) {
+      tracker.latched = true;
+      lookAwayTriggered = true;
+      tracker.cooldownUntilMs = now + 4000;
+    }
+  } else if (tracker.turnedSinceMs !== null) {
+    if (now - tracker.lastTurnedAtMs > 250) {
+      tracker.turnedSinceMs = null;
+      tracker.latched = false;
+      lookAwayHoldMs = 0;
+    } else {
+      lookAwayHoldMs = Math.min(LOOK_AWAY_HOLD_TARGET_MS, Math.round(now - tracker.turnedSinceMs));
+    }
+  }
+
+  return { lookAwayTriggered, lookAwayHoldMs, isTurnedNow: isTurned };
+}
+
+export const BLINK_CHECK_WINDOW_MS = 3000; // 3 seconds observation window for blink frequency / PERCLOS irregularity
+export interface BlinkIrregularityTrackerState {
+  unusualSinceMs: number | null;
+  lastUnusualAtMs: number;
+  latched: boolean;
+  cooldownUntilMs: number;
+}
+
+export function evaluateBlinkIrregularity(params: {
+  tracker: BlinkIrregularityTrackerState;
+  isIrregular: boolean;
+  now: number;
+}): { irregularityTriggered: boolean; irregularHoldMs: number } {
+  const { tracker, isIrregular, now } = params;
+  if (now < tracker.cooldownUntilMs) {
+    if (!isIrregular && now - tracker.lastUnusualAtMs > 300) {
+      tracker.unusualSinceMs = null;
+      tracker.latched = false;
+    }
+    return { irregularityTriggered: false, irregularHoldMs: 0 };
+  }
+
+  let irregularityTriggered = false;
+  let irregularHoldMs = 0;
+
+  if (isIrregular) {
+    if (tracker.unusualSinceMs === null) {
+      tracker.unusualSinceMs = now;
+    }
+    tracker.lastUnusualAtMs = now;
+    irregularHoldMs = Math.min(BLINK_CHECK_WINDOW_MS, Math.round(now - tracker.unusualSinceMs));
+
+    if (now - tracker.unusualSinceMs >= BLINK_CHECK_WINDOW_MS && !tracker.latched) {
+      tracker.latched = true;
+      irregularityTriggered = true;
+      tracker.cooldownUntilMs = now + 5000;
+    }
+  } else if (tracker.unusualSinceMs !== null) {
+    if (now - tracker.lastUnusualAtMs > 300) {
+      tracker.unusualSinceMs = null;
+      tracker.latched = false;
+      irregularHoldMs = 0;
+    } else {
+      irregularHoldMs = Math.min(BLINK_CHECK_WINDOW_MS, Math.round(now - tracker.unusualSinceMs));
+    }
+  }
+
+  return { irregularityTriggered, irregularHoldMs };
+}
+
 export function scoreFaceMetrics(params: {
   faceIndex: number;
   trackId: string;

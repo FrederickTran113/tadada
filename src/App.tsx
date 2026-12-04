@@ -1100,7 +1100,7 @@ export default function App() {
       badge: pendingInvites.length > 0 ? pendingInvites.length : undefined,
     },
     { id: 'students', label: tr(lang, 'Danh sách', 'Profiles'), icon: Users },
-    { id: 'analysis', label: tr(lang, 'Đồ thị thông minh', 'Smart Charts'), icon: Activity },
+    { id: 'analysis', label: tr(lang, 'Trợ lý ảo thông minh', 'Smart Assistant'), icon: Activity },
     { id: 'alerts', label: tr(lang, 'Cảnh báo', 'Alerts'), icon: Bell, badge: unseenCount },
     { id: 'reports', label: tr(lang, 'Báo cáo', 'Reports'), icon: FileText },
     { id: 'settings', label: tr(lang, 'Cài đặt', 'Settings'), icon: Settings },

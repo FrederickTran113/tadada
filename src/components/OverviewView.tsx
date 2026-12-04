@@ -213,7 +213,7 @@ export function OverviewView({
               onClick={() => onNavigate('analysis')}
               className="min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold"
             >
-              {tr(lang, 'Mở Đồ thị thông minh', 'Smart Charts')}
+              {tr(lang, 'Mở Trợ lý ảo thông minh', 'Smart Assistant')}
             </GlassButton>
           </div>
 
