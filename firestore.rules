@@ -1,0 +1,536 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function hasVerifiedEmail() {
+      return isVerified() && request.auth.token.email is string && request.auth.token.email.size() >= 3 && request.auth.token.email.size() <= 160;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isAuthorizedTeacher(userId) {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)).data.role == 'teacher' &&
+        get(/databases/$(database)/documents/users/$(userId)/members/$(request.auth.uid)).data.ownerId == userId;
+    }
+
+    function canAccessStorage(userId) {
+      return isOwner(userId) || isAuthorizedTeacher(userId);
+    }
+
+    function canWriteStorage(userId) {
+      return isVerified() && (isOwner(userId) || isAuthorizedTeacher(userId));
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasValidParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == userId;
+    }
+
+    function isValidContext(ctx) {
+      return ctx is string && ctx in ['lecture', 'note_taking', 'group_work', 'exercise', 'qa'];
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserRoot(data, userId) {
+      return data.keys().hasAll([
+        'ownerId', 'email', 'displayName', 'classContext', 'settings', 'activity', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'email', 'displayName', 'photoURL', 'classContext', 'settings', 'activity', 'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string &&
+      data.ownerId == userId &&
+      data.email is string && data.email.size() <= 160 &&
+      data.displayName is string && data.displayName.size() <= 100 &&
+      (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512)) &&
+      isValidContext(data.classContext) &&
+      data.settings is map &&
+      data.settings.keys().hasAll(['className', 'schoolYear', 'tier', 'lang', 'theme', 'soundEnabled', 'autoBackup', 'retentionDays', 'thresholds', 'camera']) &&
+      data.settings.keys().hasOnly(['className', 'schoolYear', 'tier', 'lang', 'theme', 'soundEnabled', 'autoBackup', 'retentionDays', 'thresholds', 'camera']) &&
+      data.settings.className is string && data.settings.className.size() <= 32 &&
+      data.settings.schoolYear is string && data.settings.schoolYear.size() <= 32 &&
+      data.settings.tier is string && data.settings.tier in ['basic', 'pro', 'promax', 'ultra'] &&
+      data.settings.lang is string && data.settings.lang in ['vi', 'en'] &&
+      data.settings.theme is string && data.settings.theme in ['light', 'dark'] &&
+      data.settings.soundEnabled is bool &&
+      data.settings.autoBackup is bool &&
+      data.settings.retentionDays is number &&
+      data.settings.thresholds is map &&
+      data.settings.camera is map &&
+      data.activity is list && data.activity.size() <= 40 &&
+      (data.activity.size() == 0 || data.activity[0] is map) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidStorageMember(data, userId, memberUid) {
+      return data.keys().hasAll([
+        'uid', 'ownerId', 'email', 'displayName', 'role', 'inviteId', 'joinedAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'ownerId', 'email', 'displayName', 'role', 'inviteId', 'joinedAt', 'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.uid == memberUid &&
+      isValidId(data.ownerId) &&
+      data.ownerId == userId &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+      data.displayName is string && data.displayName.size() <= 100 &&
+      data.role is string && data.role == 'teacher' &&
+      isValidId(data.inviteId) && data.inviteId.size() >= 2 && data.inviteId.size() <= 64 &&
+      data.joinedAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherInvite(data, inviteId) {
+      return data.keys().hasAll([
+        'id', 'ownerUid', 'ownerEmail', 'ownerDisplayName', 'className',
+        'invitedEmail', 'role', 'status', 'teacherUid', 'teacherDisplayName', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerUid', 'ownerEmail', 'ownerDisplayName', 'className',
+        'invitedEmail', 'role', 'status', 'teacherUid', 'teacherDisplayName', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.id == inviteId &&
+      data.id.size() >= 2 && data.id.size() <= 64 &&
+      isValidId(data.ownerUid) &&
+      data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 160 &&
+      data.ownerDisplayName is string && data.ownerDisplayName.size() <= 100 &&
+      data.className is string && data.className.size() <= 32 &&
+      data.invitedEmail is string && data.invitedEmail.size() >= 5 && data.invitedEmail.size() <= 160 &&
+      data.invitedEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$') &&
+      data.role is string && data.role == 'teacher' &&
+      data.status is string && data.status in ['pending', 'active'] &&
+      data.teacherUid is string && data.teacherUid.size() <= 128 &&
+      data.teacherDisplayName is string && data.teacherDisplayName.size() <= 100 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data, userId, studentId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'name', 'birthYear', 'gender', 'className',
+        'consent', 'faceSignatureMaps', 'habitBaseline', 'stats', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'name', 'birthYear', 'gender', 'className',
+        'consent', 'faceSignatureMaps', 'habitBaseline', 'stats', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.id == studentId &&
+      data.id.size() <= 32 &&
+      isValidId(data.ownerId) &&
+      data.ownerId == userId &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 64 &&
+      data.birthYear is int && data.birthYear >= 1950 && data.birthYear <= 2035 &&
+      data.gender is string && data.gender in ['Nam', 'Nữ', 'Khác'] &&
+      data.className is string && data.className.size() <= 32 &&
+      data.consent is map &&
+      data.consent.keys().hasAll(['granted', 'note', 'updatedAt']) &&
+      data.consent.keys().hasOnly(['granted', 'note', 'updatedAt']) &&
+      data.consent.granted is bool &&
+      data.consent.note is string && data.consent.note.size() <= 200 &&
+      data.consent.updatedAt is string && data.consent.updatedAt.size() <= 40 &&
+      data.faceSignatureMaps is list && data.faceSignatureMaps.size() <= 14 &&
+      (data.faceSignatureMaps.size() == 0 || data.faceSignatureMaps[0] is map) &&
+      data.habitBaseline is map &&
+      data.habitBaseline.keys().hasAll([
+        'ready', 'meanSei', 'ciLow', 'ciHigh', 'usualEar', 'usualMar', 'usualBpm',
+        'thrGazeH', 'thrGazeV', 'thrLookYaw', 'thrLookPitch', 'thrPerclos',
+        'preferredDistanceCm', 'habitNotes', 'customTags', 'updatedAt'
+      ]) &&
+      data.habitBaseline.keys().hasOnly([
+        'ready', 'meanSei', 'ciLow', 'ciHigh', 'usualEar', 'usualMar', 'usualBpm',
+        'thrGazeH', 'thrGazeV', 'thrLookYaw', 'thrLookPitch', 'thrPerclos',
+        'preferredDistanceCm', 'habitNotes', 'handwrittenNotes', 'customTags',
+        'autoDescription', 'autoEvaluatedAt', 'updatedAt'
+      ]) &&
+      data.habitBaseline.ready is bool &&
+      data.habitBaseline.habitNotes is list && data.habitBaseline.habitNotes.size() <= 30 &&
+      (data.habitBaseline.habitNotes.size() == 0 || data.habitBaseline.habitNotes[0] is string) &&
+      (!('handwrittenNotes' in data.habitBaseline) || (
+        data.habitBaseline.handwrittenNotes is list &&
+        data.habitBaseline.handwrittenNotes.size() <= 12 &&
+        (data.habitBaseline.handwrittenNotes.size() == 0 || data.habitBaseline.handwrittenNotes[0] is map)
+      )) &&
+      data.habitBaseline.customTags is list && data.habitBaseline.customTags.size() <= 15 &&
+      (data.habitBaseline.customTags.size() == 0 || data.habitBaseline.customTags[0] is string) &&
+      (!('autoDescription' in data.habitBaseline) || (
+        data.habitBaseline.autoDescription is string &&
+        data.habitBaseline.autoDescription.size() <= 600
+      )) &&
+      (!('autoEvaluatedAt' in data.habitBaseline) || (
+        data.habitBaseline.autoEvaluatedAt is string &&
+        data.habitBaseline.autoEvaluatedAt.size() <= 40
+      )) &&
+      data.habitBaseline.updatedAt is string && data.habitBaseline.updatedAt.size() <= 40 &&
+      data.stats is map &&
+      data.stats.keys().hasAll([
+        'sessions', 'validMinutes', 'avgSei', 'lowestSei', 'lastMeasuredAt',
+        'ticDaysObserved', 'ticPatternDays', 'distractionStreak', 'totalDistractions', 'alertCount'
+      ]) &&
+      data.stats.keys().hasOnly([
+        'sessions', 'validMinutes', 'avgSei', 'lowestSei', 'lastMeasuredAt',
+        'ticDaysObserved', 'ticPatternDays', 'distractionStreak', 'totalDistractions', 'alertCount'
+      ]) &&
+      data.stats.distractionStreak is int && data.stats.distractionStreak >= 0 && data.stats.distractionStreak <= 4 &&
+      data.stats.totalDistractions is int && data.stats.totalDistractions >= 0 &&
+      data.stats.alertCount is int && data.stats.alertCount >= 0 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidSession(data, userId, sessionId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'studentId', 'studentName', 'className',
+        'startedAt', 'endedAt', 'durationMin', 'validMin',
+        'avgSei', 'minSei', 'maxSei', 'avgEar', 'avgMar', 'avgBpm', 'perclos', 'avgDistanceCm',
+        'distractionsInSession', 'alertsTriggered', 'context', 'identitySource', 'series', 'notes', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'studentId', 'studentName', 'className',
+        'startedAt', 'endedAt', 'durationMin', 'validMin',
+        'avgSei', 'minSei', 'maxSei', 'avgEar', 'avgMar', 'avgBpm', 'perclos', 'avgDistanceCm',
+        'distractionsInSession', 'alertsTriggered', 'context', 'identitySource', 'series', 'notes', 'createdAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.id == sessionId &&
+      data.id.size() <= 64 &&
+      isValidId(data.ownerId) &&
+      data.ownerId == userId &&
+      isValidId(data.studentId) &&
+      data.studentId.size() <= 32 &&
+      data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 64 &&
+      data.className is string && data.className.size() <= 32 &&
+      data.startedAt is string && data.startedAt.size() <= 40 &&
+      data.endedAt is string && data.endedAt.size() <= 40 &&
+      data.durationMin is number && data.validMin is number &&
+      data.avgSei is number && data.minSei is number && data.maxSei is number &&
+      data.avgEar is number && data.avgMar is number && data.avgBpm is number &&
+      data.perclos is number && data.avgDistanceCm is number &&
+      data.distractionsInSession is int && data.distractionsInSession >= 0 &&
+      data.alertsTriggered is int && data.alertsTriggered >= 0 &&
+      isValidContext(data.context) &&
+      data.identitySource is string && data.identitySource in ['manual', 'face', 'sim'] &&
+      data.series is list && data.series.size() <= 120 &&
+      (data.series.size() == 0 || data.series[0] is map) &&
+      data.notes is string && data.notes.size() <= 500 &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidAlert(data, userId, alertId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'studentId', 'studentName', 'type', 'level',
+        'episodeMilestone', 'message', 'sei', 'timestamp', 'seen', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'studentId', 'studentName', 'type', 'level',
+        'episodeMilestone', 'message', 'sei', 'timestamp', 'seen', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.id == alertId &&
+      data.id.size() <= 64 &&
+      isValidId(data.ownerId) &&
+      data.ownerId == userId &&
+      isValidId(data.studentId) &&
+      data.studentId.size() <= 32 &&
+      data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 64 &&
+      data.type is string && data.type in ['DROWSY', 'LOOK_AWAY', 'VISUAL_DRIFT', 'YAWN', 'PERCLOS_HIGH', 'LOW_VS_PERSONAL', 'TIC_PATTERN', 'CONTEXT_DEVIATION', 'PHONE_DETECTED', 'OBJECT_DISTRACTION', 'HEAD_DOWN'] &&
+      data.level is int && data.level >= 1 && data.level <= 3 &&
+      data.episodeMilestone is int && data.episodeMilestone >= 1 &&
+      data.message is string && data.message.size() >= 1 && data.message.size() <= 300 &&
+      data.sei is number &&
+      data.timestamp is string && data.timestamp.size() <= 40 &&
+      data.seen is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAnalysis(data, userId, analysisId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'targetType', 'studentId', 'studentName', 'summary',
+        'trendDirection', 'focusScoreAvg', 'peakWindow', 'distractionPattern',
+        'recommendations', 'timelinePoints', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'targetType', 'studentId', 'studentName', 'summary',
+        'trendDirection', 'focusScoreAvg', 'peakWindow', 'distractionPattern',
+        'recommendations', 'timelinePoints', 'createdAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.id == analysisId &&
+      data.id.size() <= 64 &&
+      isValidId(data.ownerId) &&
+      data.ownerId == userId &&
+      data.targetType is string && data.targetType in ['student', 'all'] &&
+      isValidId(data.studentId) &&
+      data.studentId.size() <= 32 &&
+      data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 64 &&
+      data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000 &&
+      data.trendDirection is string && data.trendDirection in ['improving', 'stable', 'declining', 'mixed'] &&
+      data.focusScoreAvg is number &&
+      data.peakWindow is string && data.peakWindow.size() <= 240 &&
+      data.distractionPattern is string && data.distractionPattern.size() <= 600 &&
+      data.recommendations is list && data.recommendations.size() <= 8 &&
+      (data.recommendations.size() == 0 || data.recommendations[0] is string) &&
+      data.timelinePoints is list && data.timelinePoints.size() <= 60 &&
+      (data.timelinePoints.size() == 0 || data.timelinePoints[0] is map) &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidDetectedObject(data, userId, objectId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'category', 'labelVi', 'currentlyInFrame',
+        'detectionCount', 'maxConfidence', 'isDistractor',
+        'firstSeenAt', 'lastSeenAt', 'lastExitedAt', 'recentAppearances',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'category', 'labelVi', 'currentlyInFrame',
+        'detectionCount', 'maxConfidence', 'isDistractor',
+        'firstSeenAt', 'lastSeenAt', 'lastExitedAt', 'recentAppearances',
+        'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.id == objectId &&
+      data.id.size() <= 64 &&
+      isValidId(data.ownerId) &&
+      data.ownerId == userId &&
+      data.category is string && data.category.size() >= 1 && data.category.size() <= 48 &&
+      data.labelVi is string && data.labelVi.size() >= 1 && data.labelVi.size() <= 64 &&
+      data.currentlyInFrame is bool &&
+      data.detectionCount is int && data.detectionCount >= 1 &&
+      data.maxConfidence is number && data.maxConfidence >= 0 && data.maxConfidence <= 1 &&
+      data.isDistractor is bool &&
+      data.firstSeenAt is string && data.firstSeenAt.size() >= 1 && data.firstSeenAt.size() <= 40 &&
+      data.lastSeenAt is string && data.lastSeenAt.size() >= 1 && data.lastSeenAt.size() <= 40 &&
+      data.lastExitedAt is string && data.lastExitedAt.size() <= 40 &&
+      data.recentAppearances is list && data.recentAppearances.size() <= 10 &&
+      (data.recentAppearances.size() == 0 || data.recentAppearances[0] is map) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // 4. Teacher Invitations Collection (Owner <-> Invited Teacher Gmail)
+    match /teacherInvites/{inviteId} {
+      allow get: if isValidId(inviteId) &&
+        hasVerifiedEmail() &&
+        (resource == null || existing().ownerUid == request.auth.uid || existing().invitedEmail == request.auth.token.email.lower());
+      allow list: if hasVerifiedEmail() &&
+        (existing().ownerUid == request.auth.uid || existing().invitedEmail == request.auth.token.email.lower());
+      allow create: if isValidId(inviteId) &&
+        hasVerifiedEmail() &&
+        isValidTeacherInvite(incoming(), inviteId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().ownerEmail == request.auth.token.email.lower() &&
+        incoming().invitedEmail != request.auth.token.email.lower() &&
+        incoming().role == 'teacher' &&
+        incoming().status == 'pending' &&
+        incoming().teacherUid == '' &&
+        incoming().teacherDisplayName == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        hasValidParentUser(request.auth.uid);
+      allow update: if isValidId(inviteId) &&
+        hasVerifiedEmail() &&
+        isValidTeacherInvite(incoming(), inviteId) &&
+        existing().status == 'pending' &&
+        existing().invitedEmail == request.auth.token.email.lower() &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().invitedEmail == existing().invitedEmail &&
+        incoming().role == existing().role &&
+        incoming().status == 'active' &&
+        incoming().teacherUid == request.auth.uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'teacherUid', 'teacherDisplayName', 'updatedAt']) &&
+        existsAfter(/databases/$(database)/documents/users/$(existing().ownerUid)/members/$(request.auth.uid));
+      allow delete: if isValidId(inviteId) &&
+        hasVerifiedEmail() &&
+        (existing().ownerUid == request.auth.uid || existing().invitedEmail == request.auth.token.email.lower());
+    }
+
+    // 5. User Root Document, Teacher Members & Shared Subcollections
+    match /users/{userId} {
+      allow get: if isValidId(userId) && canAccessStorage(userId) && (resource == null || existing().ownerId == userId);
+      allow list: if false;
+      allow create: if isValidId(userId) &&
+        isVerifiedOwner(userId) &&
+        isValidUserRoot(incoming(), userId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidUserRoot(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isVerifiedOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'classContext', 'activity', 'displayName', 'photoURL', 'updatedAt'])
+          ) ||
+          (
+            isAuthorizedTeacher(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['classContext', 'activity', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      match /members/{memberUid} {
+        allow get: if isValidId(userId) && isValidId(memberUid) && isVerified() && (isOwner(userId) || request.auth.uid == memberUid);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(memberUid) &&
+          hasVerifiedEmail() &&
+          isValidStorageMember(incoming(), userId, memberUid) &&
+          memberUid == request.auth.uid &&
+          incoming().email == request.auth.token.email.lower() &&
+          incoming().joinedAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId) &&
+          exists(/databases/$(database)/documents/teacherInvites/$(incoming().inviteId)) &&
+          get(/databases/$(database)/documents/teacherInvites/$(incoming().inviteId)).data.ownerUid == userId &&
+          get(/databases/$(database)/documents/teacherInvites/$(incoming().inviteId)).data.invitedEmail == request.auth.token.email.lower() &&
+          get(/databases/$(database)/documents/teacherInvites/$(incoming().inviteId)).data.role == 'teacher' &&
+          getAfter(/databases/$(database)/documents/teacherInvites/$(incoming().inviteId)).data.status == 'active' &&
+          getAfter(/databases/$(database)/documents/teacherInvites/$(incoming().inviteId)).data.teacherUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(memberUid) && isVerified() && (isOwner(userId) || request.auth.uid == memberUid);
+      }
+
+      match /students/{studentId} {
+        allow get: if isValidId(userId) && isValidId(studentId) && canAccessStorage(userId) && (resource == null || existing().ownerId == userId);
+        allow list: if isValidId(userId) && canAccessStorage(userId) && existing().ownerId == userId;
+        allow create: if isValidId(userId) && isValidId(studentId) &&
+          canWriteStorage(userId) &&
+          isValidStudent(incoming(), userId, studentId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+        allow update: if isValidId(userId) && isValidId(studentId) &&
+          canWriteStorage(userId) &&
+          isValidStudent(incoming(), userId, studentId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'birthYear', 'gender', 'className', 'consent', 'faceSignatureMaps', 'habitBaseline', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['habitBaseline', 'stats', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(studentId) && isVerifiedOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      }
+
+      match /sessions/{sessionId} {
+        allow get: if isValidId(userId) && isValidId(sessionId) && canAccessStorage(userId) && (resource == null || existing().ownerId == userId);
+        allow list: if isValidId(userId) && canAccessStorage(userId) && existing().ownerId == userId;
+        allow create: if isValidId(userId) && isValidId(sessionId) &&
+          canWriteStorage(userId) &&
+          isValidSession(incoming(), userId, sessionId) &&
+          incoming().createdAt == request.time &&
+          hasValidParentUser(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)/students/$(incoming().studentId));
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(sessionId) && isVerifiedOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      }
+
+      match /alerts/{alertId} {
+        allow get: if isValidId(userId) && isValidId(alertId) && canAccessStorage(userId) && (resource == null || existing().ownerId == userId);
+        allow list: if isValidId(userId) && canAccessStorage(userId) && existing().ownerId == userId;
+        allow create: if isValidId(userId) && isValidId(alertId) &&
+          canWriteStorage(userId) &&
+          isValidAlert(incoming(), userId, alertId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)/students/$(incoming().studentId));
+        allow update: if isValidId(userId) && isValidId(alertId) &&
+          canWriteStorage(userId) &&
+          isValidAlert(incoming(), userId, alertId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().studentId == existing().studentId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['seen', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(alertId) && isVerifiedOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      }
+
+      match /analyses/{analysisId} {
+        allow get: if isValidId(userId) && isValidId(analysisId) && canAccessStorage(userId) && (resource == null || existing().ownerId == userId);
+        allow list: if isValidId(userId) && canAccessStorage(userId) && existing().ownerId == userId;
+        allow create: if isValidId(userId) && isValidId(analysisId) &&
+          canWriteStorage(userId) &&
+          isValidAnalysis(incoming(), userId, analysisId) &&
+          incoming().createdAt == request.time &&
+          hasValidParentUser(userId);
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(analysisId) && canWriteStorage(userId) && (resource == null || existing().ownerId == userId);
+      }
+
+      match /objects/{objectId} {
+        allow get: if isValidId(userId) && isValidId(objectId) && canAccessStorage(userId) && (resource == null || existing().ownerId == userId);
+        allow list: if isValidId(userId) && canAccessStorage(userId) && existing().ownerId == userId;
+        allow create: if isValidId(userId) && isValidId(objectId) &&
+          canWriteStorage(userId) &&
+          isValidDetectedObject(incoming(), userId, objectId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+        allow update: if isValidId(userId) && isValidId(objectId) &&
+          canWriteStorage(userId) &&
+          isValidDetectedObject(incoming(), userId, objectId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().category == existing().category &&
+          incoming().firstSeenAt == existing().firstSeenAt &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'labelVi', 'currentlyInFrame', 'detectionCount', 'maxConfidence',
+            'isDistractor', 'lastSeenAt', 'lastExitedAt', 'recentAppearances', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(objectId) && isVerifiedOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      }
+    }
+  }
+}

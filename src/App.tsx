@@ -1,0 +1,1865 @@
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import {
+  Activity,
+  Bell,
+  Camera,
+  Database,
+  FileText,
+  Image as ImageIcon,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RefreshCw,
+  Settings,
+  Share2,
+  ShieldCheck,
+  Sun,
+  UserCheck,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  ActivityLogEntry,
+  AlertRecord,
+  ClassContextId,
+  StorageRole,
+  StorageSnapshot,
+  StudentProfile,
+  TeacherInvite,
+} from './types';
+import { tr } from './lib/i18n';
+import { auth, signInWithGoogle, signOutGoogle } from './lib/firebaseClient';
+import {
+  acceptTeacherInvite,
+  createEmptySnapshot,
+  createStudentDoc,
+  deleteAnalysisDoc,
+  deleteDetectedObjectDoc,
+  deleteStudentCascade,
+  ensureUserRoot,
+  inviteTeacherByGmail,
+  leaveSharedStorage,
+  markAlertsSeenDocs,
+  markDetectedObjectExitedDoc,
+  revokeOrRemoveTeacherInvite,
+  saveAlertDoc,
+  saveAnalysisDoc,
+  saveSessionDoc,
+  subscribeReceivedTeacherInvites,
+  subscribeSentTeacherInvites,
+  subscribeUserStorage,
+  updateStudentProfileFields,
+  updateStudentStatsAndHabits,
+  updateUserRoot,
+  upsertDetectedObjectDoc,
+} from './lib/firestoreStorage';
+import {
+  computeGlobalEvalSignature,
+  computeStudentEvalSignature,
+  evaluateRosterOverall,
+  evaluateStudentForStorage,
+} from './lib/backgroundBot';
+import { applySessionToStudent, createNewStudent } from './lib/storageClient';
+import { AuthGate } from './components/AuthGate';
+import { GlassButton } from './components/GlassTouch';
+import { SkeletonView } from './components/DashboardPrimitives';
+import { OverviewView } from './components/OverviewView';
+import { CameraView, type LiveTimelineSample, type MultiCommitItem } from './components/CameraView';
+import { getDistractorGroupVi } from './lib/objectLabels';
+import {
+  DEFAULT_WALLPAPER_PREFS,
+  loadWallpaperPrefs,
+  saveWallpaperPrefs,
+  WALLPAPER_PRESETS,
+  type WallpaperPrefs,
+} from './lib/wallpaperStore';
+
+const StorageView = lazy(() =>
+  import('./components/StorageView').then((m) => ({ default: m.StorageView }))
+);
+const StudentsView = lazy(() =>
+  import('./components/StudentsAnalysisViews').then((m) => ({ default: m.StudentsView }))
+);
+const AnalysisView = lazy(() =>
+  import('./components/StudentsAnalysisViews').then((m) => ({ default: m.AnalysisView }))
+);
+const AlertsView = lazy(() =>
+  import('./components/AlertsReportsSettingsViews').then((m) => ({ default: m.AlertsView }))
+);
+const ReportsView = lazy(() =>
+  import('./components/AlertsReportsSettingsViews').then((m) => ({ default: m.ReportsView }))
+);
+const SettingsBenchmarkView = lazy(() =>
+  import('./components/AlertsReportsSettingsViews').then((m) => ({ default: m.SettingsBenchmarkView }))
+);
+const PublicLinkModal = lazy(() =>
+  import('./components/PublicLinkModal').then((m) => ({ default: m.PublicLinkModal }))
+);
+
+type NavTab =
+  | 'overview'
+  | 'camera'
+  | 'storage'
+  | 'students'
+  | 'analysis'
+  | 'alerts'
+  | 'reports'
+  | 'settings';
+
+export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState('');
+
+  const [storage, setStorage] = useState<StorageSnapshot | null>(null);
+  const storageRef = useRef<StorageSnapshot | null>(null);
+  storageRef.current = storage;
+
+  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [selectedStudentId, setSelectedStudentId] = useState<string>('');
+  const [publicUrl, setPublicUrl] = useState<string>(() =>
+    window.location.origin.replace(/^https:\/\/ais-dev-/, 'https://ais-pre-')
+  );
+  const [shareOpen, setShareOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('focuschange-sidebar-collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const reducedMotion = useReducedMotion();
+  const [liveSei, setLiveSei] = useState<number | null>(null);
+  const [cameraRunning, setCameraRunning] = useState(false);
+  const [liveStreamSeries, setLiveStreamSeries] = useState<LiveTimelineSample[]>([]);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [toastAlert, setToastAlert] = useState<AlertRecord | null>(null);
+  const [wallpaperPrefs, setWallpaperPrefs] = useState<WallpaperPrefs>(DEFAULT_WALLPAPER_PREFS);
+  const [activeStorageUid, setActiveStorageUid] = useState<string>('');
+  const [sentInvites, setSentInvites] = useState<TeacherInvite[]>([]);
+  const [receivedInvites, setReceivedInvites] = useState<TeacherInvite[]>([]);
+  const [receivedInvitesLoaded, setReceivedInvitesLoaded] = useState(false);
+  const botSyncInFlightRef = useRef(false);
+  const syncedStudentSigsRef = useRef<Record<string, string>>({});
+  const syncedGlobalSigRef = useRef<string>('');
+
+  const targetStorageUid = activeStorageUid || user?.uid || '';
+  const currentRole: StorageRole =
+    user && targetStorageUid && targetStorageUid !== user.uid ? 'teacher' : 'owner';
+
+  // Fetch public app URL (handles Cloud Run service URL)
+  useEffect(() => {
+    let mounted = true;
+    fetch('/api/public-info')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((info) => {
+        if (mounted && info?.publicUrl) {
+          setPublicUrl(info.publicUrl);
+        }
+      })
+      .catch(() => {
+        // Fallback stays window.location.origin
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Mandatory Google Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthLoading(false);
+      setWallpaperPrefs(loadWallpaperPrefs(nextUser?.uid));
+      if (!nextUser) {
+        setStorage(null);
+        setSelectedStudentId('');
+        setActiveStorageUid('');
+        setSentInvites([]);
+        setReceivedInvites([]);
+        setReceivedInvitesLoaded(false);
+        setToastAlert(null);
+        setActiveTab('overview');
+        syncedStudentSigsRef.current = {};
+        syncedGlobalSigRef.current = '';
+      } else {
+        setActiveStorageUid(nextUser.uid);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Subscribe to Teacher Invites (sent as owner + received by user's Gmail)
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    let unsubSent: (() => void) | null = null;
+    let unsubReceived: (() => void) | null = null;
+
+    void (async () => {
+      try {
+        await ensureUserRoot(user);
+        if (!active) return;
+        unsubSent = subscribeSentTeacherInvites(
+          user.uid,
+          (list) => {
+            if (active) setSentInvites(list);
+          },
+          () => {
+            // Keep UI functional if invite list fails
+          }
+        );
+        unsubReceived = subscribeReceivedTeacherInvites(
+          user.email || '',
+          (list) => {
+            if (!active) return;
+            setReceivedInvites(list);
+            setReceivedInvitesLoaded(true);
+          },
+          () => {
+            if (active) setReceivedInvitesLoaded(true);
+          }
+        );
+      } catch {
+        // Handled by main storage subscription if root fails
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (unsubSent) unsubSent();
+      if (unsubReceived) unsubReceived();
+    };
+  }, [user]);
+
+  // Safety fallback if a shared teacher invite is revoked while viewing that shared Storage
+  useEffect(() => {
+    if (!user || !receivedInvitesLoaded) return;
+    if (activeStorageUid && activeStorageUid !== user.uid) {
+      const stillAuthorized = receivedInvites.some(
+        (inv) => inv.status === 'active' && inv.ownerUid === activeStorageUid
+      );
+      if (!stillAuthorized) {
+        setActiveStorageUid(user.uid);
+      }
+    }
+  }, [activeStorageUid, receivedInvites, receivedInvitesLoaded, user]);
+
+  // Subscribe to currently selected Firestore Storage (own Storage OR accepted shared Teacher Storage)
+  useEffect(() => {
+    if (!user || !targetStorageUid) return;
+    let active = true;
+    let unsubFirestore: (() => void) | null = null;
+    setErrorMsg('');
+    setStorage(createEmptySnapshot());
+    setLiveStreamSeries([]);
+    syncedStudentSigsRef.current = {};
+    syncedGlobalSigRef.current = '';
+
+    void (async () => {
+      try {
+        if (targetStorageUid === user.uid) {
+          await ensureUserRoot(user);
+        }
+        if (!active) return;
+        unsubFirestore = subscribeUserStorage(
+          targetStorageUid,
+          (snapshot) => {
+            if (!active) return;
+            setStorage(snapshot);
+            setSelectedStudentId((prev) => {
+              if (prev && snapshot.students.some((s) => s.id === prev)) return prev;
+              return snapshot.students[0]?.id || '';
+            });
+          },
+          (err) => {
+            if (active) setErrorMsg(err.message);
+          }
+        );
+      } catch (err) {
+        if (active) {
+          setErrorMsg(err instanceof Error ? err.message : 'Không thể kết nối Storage.');
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (unsubFirestore) unsubFirestore();
+    };
+  }, [targetStorageUid, user]);
+
+  // Sync dark mode & lang on <html>
+  useEffect(() => {
+    const theme = storage?.settings.theme || 'light';
+    const lang = storage?.settings.lang || 'vi';
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.lang = lang;
+  }, [storage?.settings.theme, storage?.settings.lang]);
+
+  const appendActivity = useCallback(
+    async (actor: string, action: string, detail: string) => {
+      if (!user || !targetStorageUid) return;
+      const current = storageRef.current;
+      const entry: ActivityLogEntry = {
+        id: `ACT_${Date.now()}_${Math.floor(Math.random() * 999)}`.slice(0, 48),
+        timestamp: new Date().toISOString(),
+        actor: actor.slice(0, 64),
+        action: action.slice(0, 80),
+        detail: detail.slice(0, 240),
+      };
+      const nextActivity = [entry, ...(current?.activity || [])].slice(0, 40);
+      await updateUserRoot(targetStorageUid, { activity: nextActivity });
+    },
+    [targetStorageUid, user]
+  );
+
+  const handleSignIn = async () => {
+    setAuthError('');
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-blocked') {
+        setAuthError(
+          'Trình duyệt đã chặn cửa sổ đăng nhập Google. Vui lòng bật cho phép Popup rồi bấm thử lại.'
+        );
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthError('Bạn đã đóng cửa sổ chọn tài khoản Google. Hãy bấm đăng nhập lại để tiếp tục.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          'Tên miền này chưa được cấp phép trong Firebase Auth. Hãy mở bằng link app chính thức.'
+        );
+      } else {
+        setAuthError(err instanceof Error ? err.message : 'Đăng nhập Google không thành công.');
+      }
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOutGoogle();
+  };
+
+  const handleForceSync = async () => {
+    if (!user || !storageRef.current) return;
+    setSyncing(true);
+    try {
+      if (targetStorageUid === user.uid) {
+        await updateUserRoot(user.uid, {
+          displayName: user.displayName || 'Người dùng Google',
+          photoURL: user.photoURL || '',
+        });
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleInviteTeacher = useCallback(
+    async (gmail: string) => {
+      if (!user) return;
+      await inviteTeacherByGmail({
+        ownerUser: user,
+        className: storageRef.current?.settings.className || 'Nhóm 1',
+        gmail,
+      });
+      if (targetStorageUid === user.uid) {
+        await appendActivity(
+          user.displayName || 'Chủ kho',
+          'Mời Giáo viên qua Gmail',
+          `Đã gửi lời mời quyền Giáo viên tới ${gmail}`
+        );
+      }
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleRevokeInvite = useCallback(
+    async (invite: TeacherInvite) => {
+      if (!user) return;
+      await revokeOrRemoveTeacherInvite(user.uid, invite);
+      if (targetStorageUid === user.uid) {
+        await appendActivity(
+          user.displayName || 'Chủ kho',
+          'Thu hồi quyền Giáo viên',
+          `Đã xóa quyền truy cập của ${invite.invitedEmail}`
+        );
+      }
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleAcceptInvite = useCallback(
+    async (invite: TeacherInvite) => {
+      if (!user) return;
+      await acceptTeacherInvite(user, invite);
+      setActiveStorageUid(invite.ownerUid);
+    },
+    [user]
+  );
+
+  const handleDeclineOrLeaveInvite = useCallback(
+    async (invite: TeacherInvite) => {
+      if (!user) return;
+      if (invite.status === 'active') {
+        await leaveSharedStorage(user.uid, invite);
+      } else {
+        await revokeOrRemoveTeacherInvite(invite.ownerUid, invite);
+      }
+      if (activeStorageUid === invite.ownerUid) {
+        setActiveStorageUid(user.uid);
+      }
+    },
+    [activeStorageUid, user]
+  );
+
+  const handleAddStudentByName = useCallback(
+    async (name: string): Promise<StudentProfile> => {
+      if (!user || !targetStorageUid) throw new Error('Not authenticated');
+      const created = createNewStudent(name, {
+        className: storageRef.current?.settings.className || 'Nhóm 1',
+      });
+      await createStudentDoc(targetStorageUid, created);
+      setSelectedStudentId(created.id);
+      await appendActivity(
+        user.displayName || 'Người dùng',
+        'Thêm hồ sơ vào Storage',
+        `${created.name} (${created.id})`
+      );
+      return created;
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleAddStudentObj = useCallback(
+    async (student: StudentProfile) => {
+      if (!user || !targetStorageUid) return;
+      await createStudentDoc(targetStorageUid, student);
+      setSelectedStudentId(student.id);
+      await appendActivity(
+        user.displayName || 'Người dùng',
+        'Thêm hồ sơ vào Storage',
+        `${student.name} (${student.id})`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleAutoRegisterPerson = useCallback(
+    async (suggestedName: string, faceSignatures: number[][]): Promise<StudentProfile> => {
+      if (!user || !targetStorageUid) throw new Error('Not authenticated');
+      const created = createNewStudent(suggestedName, {
+        className: storageRef.current?.settings.className || 'Nhóm 1',
+        faceSignatures,
+      });
+      await createStudentDoc(targetStorageUid, created);
+      setSelectedStudentId((prev) => prev || created.id);
+      await appendActivity(
+        'Camera AI',
+        'Tự nhận diện người mới vào Storage',
+        `${created.name} (${created.id}) · ${faceSignatures.length} mẫu mặt 1-1`
+      );
+      return created;
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleRenameStudent = useCallback(
+    async (studentId: string, nextName: string) => {
+      if (!user || !targetStorageUid || !storageRef.current) return;
+      const cleanName = nextName.trim().slice(0, 64);
+      if (!cleanName) return;
+      const target = storageRef.current.students.find((s) => s.id === studentId);
+      if (!target) return;
+      await updateStudentProfileFields(targetStorageUid, {
+        ...target,
+        name: cleanName,
+      });
+      await appendActivity(
+        user.displayName || 'Người dùng',
+        'Đổi tên hồ sơ Storage',
+        `${target.name} → ${cleanName}`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleUpdateStudent = useCallback(
+    async (updated: StudentProfile) => {
+      if (!user || !targetStorageUid) return;
+      await updateStudentProfileFields(targetStorageUid, updated);
+    },
+    [targetStorageUid, user]
+  );
+
+  const handleDeleteStudent = useCallback(
+    async (studentId: string) => {
+      if (!user || !targetStorageUid || targetStorageUid !== user.uid || !storageRef.current) return;
+      await deleteStudentCascade(
+        targetStorageUid,
+        studentId,
+        storageRef.current.sessions,
+        storageRef.current.alerts
+      );
+      await appendActivity(
+        user.displayName || 'Người dùng',
+        'Xóa hồ sơ khỏi Storage',
+        `Đã xóa hồ sơ ${studentId} và dữ liệu liên quan.`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleImportStudentsCsv = useCallback(
+    async (rows: StudentProfile[]) => {
+      if (!user || !targetStorageUid || !storageRef.current) return;
+      const existingIds = new Set(storageRef.current.students.map((s) => s.id));
+      for (const r of rows) {
+        if (!existingIds.has(r.id)) {
+          await createStudentDoc(targetStorageUid, r);
+        }
+      }
+      await appendActivity(
+        user.displayName || 'Người dùng',
+        'Nhập CSV vào Storage',
+        `Đã thêm ${rows.length} hồ sơ.`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleSaveFaceSignatures = useCallback(
+    async (studentId: string, signatures: number[][]) => {
+      if (!user || !targetStorageUid || !storageRef.current) return;
+      const target = storageRef.current.students.find((s) => s.id === studentId);
+      if (!target) return;
+      const updated: StudentProfile = {
+        ...target,
+        faceSignatures: signatures,
+        habitBaseline: {
+          ...target.habitBaseline,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      await updateStudentProfileFields(targetStorageUid, updated);
+      await appendActivity(
+        'Camera',
+        'Học vector khuôn mặt',
+        `Đã lưu ${signatures.length} mẫu nhận diện cho ${target.name} vào Storage.`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleEnrichFaceSignature = useCallback(
+    async (studentId: string, newSig: number[]) => {
+      if (!user || !targetStorageUid || !storageRef.current) return;
+      const target = storageRef.current.students.find((s) => s.id === studentId);
+      if (!target || target.faceSignatures.length >= 14) return;
+      const updated: StudentProfile = {
+        ...target,
+        faceSignatures: [...target.faceSignatures, newSig].slice(0, 14),
+        habitBaseline: {
+          ...target.habitBaseline,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      await updateStudentProfileFields(targetStorageUid, updated);
+    },
+    [targetStorageUid, user]
+  );
+
+  const handleUpsertObjectDetection = useCallback(
+    async (payload: {
+      id: string;
+      category: string;
+      labelVi: string;
+      confidence: number;
+      isDistractor: boolean;
+      incrementCount: boolean;
+      currentlyInFrame: boolean;
+    }) => {
+      if (!user || !targetStorageUid) return;
+      const existing = storageRef.current?.objects.find((o) => o.id === payload.id) || null;
+      await upsertDetectedObjectDoc(targetStorageUid, { ...payload, existing });
+      if (!existing || (payload.isDistractor && payload.incrementCount)) {
+        await appendActivity(
+          'YOLO Vision',
+          payload.isDistractor
+            ? `Ghi nhận vật gây mất tập trung: ${payload.labelVi}`
+            : `Đồ dùng học tập (An toàn · Tập trung): ${payload.labelVi}`,
+          `${payload.labelVi} (${Math.round(payload.confidence * 100)}%)`
+        );
+      }
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleMarkObjectsExited = useCallback(
+    async (objectIds: string[]) => {
+      if (!user || !targetStorageUid || objectIds.length === 0) return;
+      for (const objId of objectIds) {
+        const existing = storageRef.current?.objects.find((o) => o.id === objId);
+        if (existing?.currentlyInFrame) {
+          await markDetectedObjectExitedDoc(targetStorageUid, objId);
+        }
+      }
+    },
+    [targetStorageUid, user]
+  );
+
+  const handleDeleteObject = useCallback(
+    async (objectId: string) => {
+      if (!user || !targetStorageUid || targetStorageUid !== user.uid) return;
+      await deleteDetectedObjectDoc(targetStorageUid, objectId);
+      await appendActivity('Storage', 'Xóa bản ghi vật thể', objectId);
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleTriggerObjectDistractionAlert = useCallback(
+    async (
+      student: StudentProfile | null,
+      category: string,
+      labelVi: string,
+      confidence: number
+    ) => {
+      if (!user || !targetStorageUid) return;
+      const targetStudent = student || storageRef.current?.students[0] || null;
+      const pct = Math.round(confidence * 100);
+      if (!targetStudent) return;
+      const langCur = storageRef.current?.settings.lang || 'vi';
+      const groupLabel = getDistractorGroupVi(category, langCur);
+      const alertType: AlertRecord['type'] =
+        category === 'cell phone' ? 'PHONE_DETECTED' : 'OBJECT_DISTRACTION';
+
+      const alert: AlertRecord = {
+        id: `ALT_OBJ_${Date.now()}_${targetStudent.id}`.slice(0, 64),
+        studentId: targetStudent.id,
+        studentName: targetStudent.name,
+        type: alertType,
+        level: 3,
+        episodeMilestone: Math.max(
+          1,
+          (targetStudent.stats.alertCount || 0) * 5 + targetStudent.stats.distractionStreak + 1
+        ),
+        message:
+          langCur === 'en'
+            ? `Distractor object (${labelVi} — ${groupLabel}, ${pct}%) stayed >= 2s in ${targetStudent.name}'s frame (+1 distraction).`
+            : `Vật gây mất tập trung "${labelVi}" (${groupLabel}, ${pct}%) xuất hiện liên tục >= 2 giây trong khung của ${targetStudent.name} (+1 lần mất tập trung).`,
+        sei: 42,
+        timestamp: new Date().toISOString(),
+        seen: false,
+      };
+      setToastAlert(alert);
+      window.setTimeout(() => {
+        setToastAlert((cur) => (cur?.id === alert.id ? null : cur));
+      }, 6500);
+      await saveAlertDoc(targetStorageUid, alert);
+      await appendActivity(
+        'YOLO Vision',
+        `Mất tập trung (>=2s): ${labelVi}`,
+        `${targetStudent.name} · ${groupLabel} (${pct}%)`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleTriggerFiveEpisodeAlert = useCallback(
+    async (
+      student: StudentProfile,
+      alert: AlertRecord,
+      nextStreak: number,
+      totalDistractionsDelta: number
+    ) => {
+      if (!user || !targetStorageUid) return;
+      setToastAlert(alert);
+      window.setTimeout(() => {
+        setToastAlert((cur) => (cur?.id === alert.id ? null : cur));
+      }, 6500);
+
+      await saveAlertDoc(targetStorageUid, alert);
+
+      const latestStudent =
+        storageRef.current?.students.find((s) => s.id === student.id) || student;
+      const updatedStudent: StudentProfile = {
+        ...latestStudent,
+        stats: {
+          ...latestStudent.stats,
+          distractionStreak: Math.max(0, Math.min(4, nextStreak)),
+          totalDistractions: latestStudent.stats.totalDistractions + Math.max(0, totalDistractionsDelta),
+          alertCount: latestStudent.stats.alertCount + 1,
+        },
+      };
+      await updateStudentStatsAndHabits(targetStorageUid, updatedStudent);
+      await appendActivity(
+        student.name,
+        `Thông báo mốc #${alert.episodeMilestone} lần mất tập trung`,
+        alert.message
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleCommitMultiSessions = useCallback(
+    async (items: MultiCommitItem[]) => {
+      if (!user || !targetStorageUid || items.length === 0) return;
+      const latestStudents = storageRef.current?.students || [];
+
+      for (const item of items) {
+        await saveSessionDoc(targetStorageUid, item.session);
+        const target = latestStudents.find((s) => s.id === item.session.studentId);
+        if (target) {
+          const updated = applySessionToStudent(
+            target,
+            item.session,
+            item.latestStreak,
+            item.uncommittedDistractions,
+            0
+          );
+          await updateStudentStatsAndHabits(targetStorageUid, updated);
+        }
+      }
+
+      await appendActivity(
+        'Camera đa người',
+        `Lưu đồng thời ${items.length} hồ sơ vào Storage`,
+        items.map((i) => `${i.session.studentName}: SEI ${i.session.avgSei}`).join(' · ')
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleResetPersonHabits = useCallback(
+    async (studentId: string) => {
+      if (!user || !targetStorageUid || !storageRef.current) return;
+      const target = storageRef.current.students.find((s) => s.id === studentId);
+      if (!target) return;
+      const resetStudent: StudentProfile = {
+        ...target,
+        faceSignatures: [],
+        habitBaseline: {
+          ...target.habitBaseline,
+          ready: false,
+          meanSei: 80,
+          ciLow: 70,
+          ciHigh: 90,
+          habitNotes: [],
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      await updateStudentProfileFields(targetStorageUid, resetStudent);
+      await appendActivity(
+        user.displayName || 'Người dùng',
+        'Đặt lại thói quen cá nhân',
+        `Đã đặt lại ngưỡng thói quen cho ${target.name}.`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const handleImportSnapshot = useCallback(
+    async (incoming: Partial<StorageSnapshot>) => {
+      if (!user || !targetStorageUid || !storageRef.current) return;
+      const existingStudentIds = new Set(storageRef.current.students.map((s) => s.id));
+      for (const st of incoming.students || []) {
+        if (!existingStudentIds.has(st.id)) {
+          await createStudentDoc(targetStorageUid, st);
+        }
+      }
+      const existingSessionIds = new Set(storageRef.current.sessions.map((s) => s.id));
+      for (const ses of incoming.sessions || []) {
+        if (!existingSessionIds.has(ses.id)) {
+          await saveSessionDoc(targetStorageUid, ses);
+        }
+      }
+      const existingAlertIds = new Set(storageRef.current.alerts.map((a) => a.id));
+      for (const al of incoming.alerts || []) {
+        if (!existingAlertIds.has(al.id)) {
+          await saveAlertDoc(targetStorageUid, al);
+        }
+      }
+      await appendActivity(
+        user.displayName || 'Người dùng',
+        'Khôi phục dữ liệu Storage',
+        `Đã nhập ${(incoming.students || []).length} hồ sơ và ${(incoming.sessions || []).length} phiên.`
+      );
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  const syncBotEvaluations = useCallback(
+    async (targetId: string = 'ALL', force = false) => {
+      if (!user || !targetStorageUid || !storageRef.current || botSyncInFlightRef.current) return;
+      botSyncInFlightRef.current = true;
+      try {
+        const current = storageRef.current;
+        const lang = current.settings.lang;
+        const targets =
+          targetId === 'ALL'
+            ? current.students
+            : current.students.filter((s) => s.id === targetId);
+
+        let updatedStudentsCount = 0;
+
+        for (const student of targets) {
+          const sig = computeStudentEvalSignature(
+            student,
+            current.sessions,
+            current.alerts,
+            current.objects,
+            lang
+          );
+          const missingAutoDesc = !student.habitBaseline.autoDescription;
+          const hasExistingBotReport = current.analyses.some((a) =>
+            a.id.startsWith(`BOT_${student.id}_`)
+          );
+
+          if (
+            !force &&
+            syncedStudentSigsRef.current[student.id] === sig &&
+            !missingAutoDesc &&
+            hasExistingBotReport
+          ) {
+            continue;
+          }
+
+          syncedStudentSigsRef.current[student.id] = sig;
+          const outcome = evaluateStudentForStorage({
+            student,
+            sessions: current.sessions,
+            alerts: current.alerts,
+            objects: current.objects,
+            lang,
+          });
+
+          const prevDesc = student.habitBaseline.autoDescription || '';
+          const prevTags = (student.habitBaseline.customTags || []).join('|');
+          const nextTags = outcome.extractedTags.join('|');
+          if (force || prevDesc !== outcome.autoDescription || prevTags !== nextTags) {
+            await updateStudentProfileFields(targetStorageUid, outcome.updatedStudent);
+            updatedStudentsCount += 1;
+          }
+
+          const latestAnalyses = storageRef.current?.analyses || current.analyses;
+          const oldReports = latestAnalyses.filter(
+            (a) => a.id.startsWith(`BOT_${student.id}_`) && a.id !== outcome.report.id
+          );
+          for (const old of oldReports) {
+            await deleteAnalysisDoc(targetStorageUid, old.id);
+          }
+          await saveAnalysisDoc(targetStorageUid, outcome.report);
+        }
+
+        if (targetId === 'ALL' && current.students.length > 0) {
+          const globalSig = computeGlobalEvalSignature(current);
+          const latestAnalyses = storageRef.current?.analyses || current.analyses;
+          const hasGlobalReport = latestAnalyses.some((a) => a.id.startsWith('BOT_ALL_'));
+          if (force || syncedGlobalSigRef.current !== globalSig || !hasGlobalReport) {
+            syncedGlobalSigRef.current = globalSig;
+            const overallReport = evaluateRosterOverall(current);
+            const oldGlobal = latestAnalyses.filter(
+              (a) => a.id.startsWith('BOT_ALL_') && a.id !== overallReport.id
+            );
+            for (const old of oldGlobal) {
+              await deleteAnalysisDoc(targetStorageUid, old.id);
+            }
+            await saveAnalysisDoc(targetStorageUid, overallReport);
+          }
+        }
+
+        if (force && updatedStudentsCount > 0) {
+          await appendActivity(
+            'Focus Bot',
+            tr(
+              lang,
+              `Tự động đánh giá & ghi mô tả (${updatedStudentsCount} hồ sơ)`,
+              `Auto-evaluated & saved descriptions (${updatedStudentsCount} profile(s))`
+            ),
+            tr(
+              lang,
+              'Đã cập nhật đồ thị SEI + cột cảnh báo và mô tả thói quen vào Storage.',
+              'Updated SEI + alert charts and habit descriptions in Storage.'
+            )
+          );
+        }
+      } finally {
+        botSyncInFlightRef.current = false;
+      }
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
+  // Silent background evaluation whenever Storage data changes (debounced)
+  const storageEvalFingerprint = storage
+    ? `${computeGlobalEvalSignature(storage)}|${storage.students
+        .map((s) => `${s.id}:${s.stats.sessions}:${s.stats.totalDistractions}:${s.stats.avgSei}`)
+        .join(',')}`
+    : '';
+
+  useEffect(() => {
+    if (!user || !storageRef.current || storageRef.current.students.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void syncBotEvaluations('ALL', false);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [storageEvalFingerprint, syncBotEvaluations, user]);
+
+  // Silent periodic background sweep every 25s while signed in
+  useEffect(() => {
+    if (!user) return;
+    const intervalId = window.setInterval(() => {
+      if (storageRef.current && storageRef.current.students.length > 0) {
+        void syncBotEvaluations('ALL', false);
+      }
+    }, 25_000);
+    return () => window.clearInterval(intervalId);
+  }, [syncBotEvaluations, user]);
+
+  const handleMarkAllSeen = useCallback(async () => {
+    if (!user || !targetStorageUid || !storageRef.current) return;
+    const unseenIds = storageRef.current.alerts.filter((a) => !a.seen).map((a) => a.id);
+    if (unseenIds.length > 0) {
+      await markAlertsSeenDocs(targetStorageUid, unseenIds);
+    }
+  }, [targetStorageUid, user]);
+
+  const handleMarkOneSeen = useCallback(
+    async (id: string) => {
+      if (!user || !targetStorageUid) return;
+      await markAlertsSeenDocs(targetStorageUid, [id]);
+    },
+    [targetStorageUid, user]
+  );
+
+  const handleUpdateSettings = useCallback(
+    async (patch: Partial<StorageSnapshot['settings']>) => {
+      if (!user || !targetStorageUid || !storageRef.current) return;
+      const nextSettings = { ...storageRef.current.settings, ...patch };
+      setStorage((prev) => (prev ? { ...prev, settings: nextSettings } : prev));
+      if (targetStorageUid === user.uid) {
+        await updateUserRoot(user.uid, { settings: nextSettings });
+      }
+    },
+    [targetStorageUid, user]
+  );
+
+  const handleChangeContext = useCallback(
+    async (ctx: ClassContextId) => {
+      if (!user || !targetStorageUid) return;
+      setStorage((prev) => (prev ? { ...prev, classContext: ctx } : prev));
+      await updateUserRoot(targetStorageUid, { classContext: ctx });
+    },
+    [targetStorageUid, user]
+  );
+
+  const handleCameraChangeContext = useCallback(
+    (ctx: ClassContextId) => {
+      void handleChangeContext(ctx);
+    },
+    [handleChangeContext]
+  );
+
+  const handleToggleSound = useCallback(() => {
+    const current = storageRef.current;
+    if (!current) return;
+    void handleUpdateSettings({ soundEnabled: !current.settings.soundEnabled });
+  }, [handleUpdateSettings]);
+
+  const handleUpdateCameraSettings = useCallback(
+    (patch: Partial<StorageSnapshot['settings']['camera']>) => {
+      const current = storageRef.current;
+      if (!current) return;
+      void handleUpdateSettings({
+        camera: { ...current.settings.camera, ...patch },
+      });
+    },
+    [handleUpdateSettings]
+  );
+
+  const handleLiveSeiChange = useCallback((sei: number | null, running: boolean) => {
+    setLiveSei(sei);
+    setCameraRunning(running);
+  }, []);
+
+  const handleLiveTimelineSample = useCallback((samples: LiveTimelineSample[]) => {
+    setLiveStreamSeries((prev) => [...prev, ...samples].slice(-120));
+  }, []);
+
+  const handleUpdateWallpaper = useCallback(
+    (next: WallpaperPrefs) => {
+      setWallpaperPrefs(next);
+      saveWallpaperPrefs(user?.uid, next);
+    },
+    [user?.uid]
+  );
+
+  // Auth loading state
+  if (authLoading) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center p-6">
+        <div className="glass-panel rounded-3xl px-8 py-6 text-sm font-semibold">
+          Đang kiểm tra đăng nhập Google...
+        </div>
+      </div>
+    );
+  }
+
+  // Mandatory Google Sign-In Gate
+  if (!user) {
+    return (
+      <>
+        <AuthGate
+          onSignIn={handleSignIn}
+          onOpenShare={() => setShareOpen(true)}
+          loadingAuth={authLoading}
+          authError={authError}
+        />
+        <Suspense fallback={null}>
+          <PublicLinkModal
+            open={shareOpen}
+            onClose={() => setShareOpen(false)}
+            publicUrl={publicUrl}
+            lang="vi"
+          />
+        </Suspense>
+      </>
+    );
+  }
+
+  if (errorMsg) {
+    let readableError = errorMsg;
+    try {
+      const parsed = JSON.parse(errorMsg);
+      if (parsed?.error && parsed?.operationType) {
+        readableError = `Không thể đồng bộ Storage (${parsed.operationType}): ${parsed.error}`;
+      }
+    } catch {
+      // Keep plain message
+    }
+
+    return (
+      <div className="min-h-dvh flex items-center justify-center p-6">
+        <div className="glass-panel rounded-3xl p-8 max-w-md text-center space-y-4">
+          <h1 className="text-xl font-bold">FocusChange AI</h1>
+          <p className="text-sm text-rose-600 dark:text-rose-400 break-words">{readableError}</p>
+          <div className="flex justify-center gap-2">
+            <GlassButton
+              variant="primary"
+              onClick={() => window.location.reload()}
+              className="min-h-[42px] px-4 py-2 rounded-xl text-sm font-semibold"
+            >
+              Thử lại
+            </GlassButton>
+            <GlassButton
+              onClick={() => void handleSignOut()}
+              className="min-h-[42px] px-4 py-2 rounded-xl text-sm"
+            >
+              Đăng xuất
+            </GlassButton>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!storage) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center p-6">
+        <div className="glass-panel rounded-3xl px-8 py-6 text-sm font-medium">
+          Đang mở Storage riêng cho {user.displayName || user.email}...
+        </div>
+      </div>
+    );
+  }
+
+  const lang = storage.settings.lang;
+  const unseenCount = storage.alerts.filter((a) => !a.seen).length;
+  const userDisplayName = user.displayName || user.email || 'Người dùng Google';
+  const pendingInvites = receivedInvites.filter((inv) => inv.status === 'pending');
+  const activeSharedInvites = receivedInvites.filter((inv) => inv.status === 'active');
+  const activeSharedInvite =
+    currentRole === 'teacher'
+      ? activeSharedInvites.find((inv) => inv.ownerUid === targetStorageUid) || null
+      : null;
+
+  const navItems: { id: NavTab; label: string; icon: typeof LayoutDashboard; badge?: number }[] = [
+    { id: 'overview', label: tr(lang, 'Tổng quan', 'Overview'), icon: LayoutDashboard },
+    { id: 'camera', label: tr(lang, 'Đo Camera', 'Camera'), icon: Camera },
+    {
+      id: 'storage',
+      label: 'Storage',
+      icon: Database,
+      badge: pendingInvites.length > 0 ? pendingInvites.length : undefined,
+    },
+    { id: 'students', label: tr(lang, 'Danh sách', 'Profiles'), icon: Users },
+    { id: 'analysis', label: tr(lang, 'Đồ thị thông minh', 'Smart Charts'), icon: Activity },
+    { id: 'alerts', label: tr(lang, 'Cảnh báo', 'Alerts'), icon: Bell, badge: unseenCount },
+    { id: 'reports', label: tr(lang, 'Báo cáo', 'Reports'), icon: FileText },
+    { id: 'settings', label: tr(lang, 'Cài đặt', 'Settings'), icon: Settings },
+  ];
+
+  const mobileBottomItems = navItems.filter((item) =>
+    ['overview', 'camera', 'storage', 'analysis', 'alerts'].includes(item.id)
+  );
+
+  const activePresetClass =
+    WALLPAPER_PRESETS.find((p) => p.id === wallpaperPrefs.presetId)?.previewClass || '';
+
+  return (
+    <div className="min-h-dvh flex flex-col lg:flex-row relative">
+      {/* Custom Website Wallpaper + Readability Scrim + Ambient Aurora Layer */}
+      <div aria-hidden="true" className="fixed inset-0 -z-20 overflow-hidden pointer-events-none no-print">
+        {wallpaperPrefs.imageDataUrl ? (
+          <>
+            <div
+              className="absolute inset-0 bg-cover bg-center transition-[filter] duration-300"
+              style={{
+                backgroundImage: `url("${wallpaperPrefs.imageDataUrl}")`,
+                filter: wallpaperPrefs.blurPx > 0 ? `blur(${wallpaperPrefs.blurPx}px)` : undefined,
+                transform: 'scale(1.05)',
+              }}
+            />
+            <div
+              className="absolute inset-0 bg-slate-50 dark:bg-slate-950 transition-opacity duration-300"
+              style={{ opacity: wallpaperPrefs.dimOpacity }}
+            />
+          </>
+        ) : (
+          wallpaperPrefs.presetId !== 'default' && (
+            <div className={`absolute inset-0 ${activePresetClass} transition-colors duration-500`} />
+          )
+        )}
+
+        {wallpaperPrefs.motionEffects && (
+          <>
+            <div className="ambient-orb-a absolute -top-24 -left-24 w-[420px] h-[420px] rounded-full bg-indigo-500/20 dark:bg-indigo-500/25 blur-3xl" />
+            <div className="ambient-orb-b absolute -bottom-24 -right-24 w-[460px] h-[460px] rounded-full bg-teal-400/20 dark:bg-cyan-500/20 blur-3xl" />
+          </>
+        )}
+      </div>
+
+      {/* Global 5-Episode Floating Glass Toast Notification */}
+      <AnimatePresence>
+        {toastAlert && (
+          <motion.div
+            initial={{ opacity: 0, y: -24, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -18, scale: 0.96 }}
+            transition={{ type: 'spring', stiffness: 360, damping: 28 }}
+            className="fixed top-4 right-4 left-4 sm:left-auto sm:max-w-md z-50 glass-panel rounded-2xl p-4 border-rose-400/70 bg-rose-50/90 dark:bg-rose-950/85 shadow-2xl no-print"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                <Bell className="w-4 h-4" />
+              </div>
+              <div className="flex-1 min-w-0 space-y-1">
+                <div className="text-xs font-bold text-rose-700 dark:text-rose-300 font-mono">
+                  {tr(
+                    lang,
+                    `THÔNG BÁO MỐC #${toastAlert.episodeMilestone} · ${toastAlert.studentName}`,
+                    `MILESTONE #${toastAlert.episodeMilestone} ALERT · ${toastAlert.studentName}`
+                  )}
+                </div>
+                <p className="text-xs sm:text-sm font-medium text-slate-900 dark:text-slate-100">
+                  {toastAlert.message}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setToastAlert(null)}
+                aria-label="Close alert"
+                className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Desktop Collapsible SaaS Sidebar */}
+      <motion.aside
+        animate={reducedMotion ? undefined : { width: sidebarCollapsed ? 84 : 264 }}
+        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+        className={`hidden lg:flex shrink-0 flex-col justify-between saas-sidebar lg:my-4 lg:ml-4 lg:rounded-3xl p-3.5 no-print sticky top-4 h-[calc(100dvh-2rem)] ${
+          sidebarCollapsed ? 'w-[84px]' : 'w-[264px]'
+        }`}
+      >
+        <div className="space-y-4 overflow-y-auto pr-0.5">
+          {/* Brand Logo & Collapse Toggle */}
+          <div className={`px-1 pt-1 flex items-center ${sidebarCollapsed ? 'justify-center' : 'justify-between gap-2'}`}>
+            <button
+              type="button"
+              onClick={() => setActiveTab('overview')}
+              className="flex items-center gap-2.5 min-w-0 cursor-pointer"
+              title="FocusChange AI"
+            >
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#3B82F6] to-[#22D3EE] text-white flex items-center justify-center shrink-0 shadow-md shadow-blue-500/25">
+                <Camera className="w-4 h-4" />
+              </div>
+              {!sidebarCollapsed && (
+                <div className="text-left min-w-0">
+                  <div className="text-sm font-extrabold tracking-tight font-display whitespace-nowrap text-slate-900 dark:text-white">
+                    FocusChange AI
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                    CV Analytics Suite
+                  </div>
+                </div>
+              )}
+            </button>
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSidebarCollapsed(true);
+                  try {
+                    window.localStorage.setItem('focuschange-sidebar-collapsed', '1');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                aria-label={tr(lang, 'Thu gọn thanh bên', 'Collapse sidebar')}
+                title={tr(lang, 'Thu gọn thanh bên', 'Collapse sidebar')}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
+              >
+                <PanelLeftClose className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {sidebarCollapsed && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={() => {
+                  setSidebarCollapsed(false);
+                  try {
+                    window.localStorage.setItem('focuschange-sidebar-collapsed', '0');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                aria-label={tr(lang, 'Mở rộng thanh bên', 'Expand sidebar')}
+                title={tr(lang, 'Mở rộng thanh bên', 'Expand sidebar')}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Primary Navigation */}
+          <nav className="space-y-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={sidebarCollapsed ? item.label : undefined}
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full min-h-[42px] px-3 py-2 rounded-xl text-sm font-semibold transition-all flex items-center cursor-pointer ${
+                    sidebarCollapsed ? 'justify-center relative' : 'justify-between gap-2'
+                  } ${
+                    active
+                      ? 'bg-[#3B82F6] text-white shadow-md shadow-blue-500/25'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-white/8 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-3 whitespace-nowrap min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </span>
+                  {item.badge !== undefined && item.badge > 0 && !sidebarCollapsed && (
+                    <span
+                      className={`font-mono text-[11px] tabular-nums px-1.5 py-0.5 rounded-md ${
+                        active
+                          ? 'bg-white/20 text-white'
+                          : 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                  {item.badge !== undefined && item.badge > 0 && sidebarCollapsed && (
+                    <span className="absolute top-1.5 right-2 w-2 h-2 rounded-full bg-rose-500" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Shared Storage Switcher in Sidebar */}
+          {activeSharedInvites.length > 0 && !sidebarCollapsed && (
+            <div className="glass-subtle rounded-2xl p-2.5 space-y-1.5">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1">
+                {tr(lang, 'Kho dữ liệu đang mở', 'Active Storage')}
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveStorageUid(user.uid)}
+                className={`w-full text-left px-2.5 py-1.5 rounded-xl text-xs font-semibold truncate transition-colors cursor-pointer ${
+                  targetStorageUid === user.uid
+                    ? 'bg-[#3B82F6] text-white'
+                    : 'hover:bg-slate-200/60 dark:hover:bg-white/10'
+                }`}
+              >
+                {tr(lang, 'Kho riêng của tôi', 'My Storage')}
+              </button>
+              {activeSharedInvites.map((inv) => (
+                <button
+                  key={inv.id}
+                  type="button"
+                  onClick={() => setActiveStorageUid(inv.ownerUid)}
+                  className={`w-full text-left px-2.5 py-1.5 rounded-xl text-xs font-semibold truncate transition-colors flex items-center gap-1.5 cursor-pointer ${
+                    targetStorageUid === inv.ownerUid
+                      ? 'bg-[#10B981] text-white'
+                      : 'hover:bg-slate-200/60 dark:hover:bg-white/10'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{inv.ownerDisplayName} (GV)</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-2.5 pt-3 border-t border-slate-200/70 dark:border-white/10">
+          {/* Signed-in Google Profile Strip */}
+          <div className={`glass-subtle rounded-2xl p-2 flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-2.5'}`}>
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt={userDisplayName}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-xl object-cover shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-xl bg-[#3B82F6] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                {userDisplayName.slice(0, 1).toUpperCase()}
+              </div>
+            )}
+            {!sidebarCollapsed && (
+              <>
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold truncate">{userDisplayName}</div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    {currentRole === 'teacher'
+                      ? tr(lang, 'Vai trò: Giáo viên', 'Role: Teacher')
+                      : user.email}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  title={tr(lang, 'Đăng xuất Google', 'Sign out')}
+                  aria-label={tr(lang, 'Đăng xuất Google', 'Sign out')}
+                  className="p-1.5 rounded-lg hover:bg-rose-500/15 text-slate-500 hover:text-rose-500 transition-colors shrink-0 cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </>
+            )}
+          </div>
+
+          {!sidebarCollapsed ? (
+            <>
+              <div className="flex gap-2">
+                <GlassButton
+                  onClick={() =>
+                    void handleUpdateSettings({
+                      theme: storage.settings.theme === 'light' ? 'dark' : 'light',
+                    })
+                  }
+                  className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-semibold"
+                >
+                  {storage.settings.theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+                  <span>{storage.settings.theme === 'light' ? tr(lang, 'Tối', 'Dark') : tr(lang, 'Sáng', 'Light')}</span>
+                </GlassButton>
+                <GlassButton
+                  onClick={() =>
+                    void handleUpdateSettings({
+                      lang: storage.settings.lang === 'vi' ? 'en' : 'vi',
+                    })
+                  }
+                  className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-semibold"
+                >
+                  {lang === 'vi' ? 'VI · EN' : 'EN · VI'}
+                </GlassButton>
+              </div>
+              <GlassButton
+                onClick={() => setActiveTab('settings')}
+                className="w-full min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold"
+              >
+                <ImageIcon className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span>{tr(lang, 'Hình nền & Hiệu ứng', 'Wallpaper & Effects')}</span>
+              </GlassButton>
+            </>
+          ) : (
+            <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void handleUpdateSettings({
+                    theme: storage.settings.theme === 'light' ? 'dark' : 'light',
+                  })
+                }
+                title={storage.settings.theme === 'light' ? tr(lang, 'Chế độ tối', 'Dark Mode') : tr(lang, 'Chế độ sáng', 'Light Mode')}
+                className="w-10 h-10 rounded-xl glass-subtle flex items-center justify-center cursor-pointer"
+              >
+                {storage.settings.theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                title={tr(lang, 'Đăng xuất', 'Sign out')}
+                className="w-10 h-10 rounded-xl glass-subtle flex items-center justify-center text-rose-500 cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      </motion.aside>
+
+      {/* Main Column */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Desktop 3-Zone Top Header & Mobile Compact Header */}
+        <header className="sticky top-0 z-30 no-print px-4 pt-3 lg:pt-4">
+          <div className="glass-panel rounded-2xl px-4 sm:px-5 h-14 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('overview')}
+                className="lg:hidden inline-flex items-center gap-2 text-base font-extrabold tracking-tight font-display whitespace-nowrap shrink-0"
+              >
+                <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#3B82F6] to-[#22D3EE] text-white flex items-center justify-center">
+                  <Camera className="w-3.5 h-3.5" />
+                </span>
+                <span>FocusChange AI</span>
+              </button>
+
+              <div className="hidden lg:flex items-center gap-2.5 min-w-0">
+                <span className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                  {navItems.find((n) => n.id === activeTab)?.label}
+                </span>
+                <span aria-hidden="true" className="text-slate-400">·</span>
+                <span className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  {storage.settings.className}
+                  {currentRole === 'teacher' && activeSharedInvite
+                    ? ` · ${tr(lang, 'Giáo viên kho chung', 'Shared Teacher')}`
+                    : ` · ${tr(lang, 'Đồng bộ Cloud', 'Cloud Synced')}`}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {cameraRunning && (
+                <GlassButton
+                  variant={activeTab === 'camera' ? 'cyan' : 'emerald'}
+                  onClick={() => setActiveTab('camera')}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap"
+                >
+                  <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
+                  <span className="font-mono tabular-nums">
+                    {tr(lang, 'LIVE', 'LIVE')} {liveSei !== null ? `· SEI ${liveSei}` : ''}
+                  </span>
+                </GlassButton>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleForceSync()}
+                disabled={syncing}
+                title={tr(lang, 'Đồng bộ Cloud Storage', 'Sync Cloud Storage')}
+                aria-label={tr(lang, 'Đồng bộ Cloud Storage', 'Sync Cloud Storage')}
+                className="hidden sm:inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl glass-subtle text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-blue-500/35 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-emerald-500 ${syncing ? 'animate-spin' : ''}`} />
+                <span className="hidden xl:inline">{syncing ? tr(lang, 'Đang đồng bộ', 'Syncing') : tr(lang, 'Cloud OK', 'Cloud OK')}</span>
+              </button>
+
+              <GlassButton
+                variant="primary"
+                onClick={() => setShareOpen(true)}
+                className="min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>{tr(lang, 'Link & QR', 'Link & QR')}</span>
+              </GlassButton>
+
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                aria-label="Menu"
+                className="lg:hidden min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl glass-subtle"
+              >
+                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              </button>
+            </div>
+          </div>
+
+          {/* Mobile Secondary Drawer */}
+          {mobileMenuOpen && (
+            <div className="lg:hidden mt-2 glass-panel rounded-2xl p-3 space-y-1">
+              <div className="px-3 py-2 mb-1 rounded-xl glass-subtle flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold truncate">{userDisplayName}</div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    {currentRole === 'teacher'
+                      ? tr(lang, 'Đang dùng: Giáo viên', 'Role: Teacher')
+                      : user.email}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-300 text-xs font-semibold shrink-0 inline-flex items-center gap-1"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  {tr(lang, 'Thoát', 'Out')}
+                </button>
+              </div>
+              {activeSharedInvites.length > 0 && (
+                <div className="px-2 py-2 mb-1 rounded-xl glass-subtle space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 px-1">
+                    {tr(lang, 'Chuyển kho dữ liệu', 'Switch Storage')}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveStorageUid(user.uid);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold ${
+                      targetStorageUid === user.uid ? 'bg-indigo-600 text-white' : ''
+                    }`}
+                  >
+                    {tr(lang, 'Kho riêng của tôi', 'My Storage')}
+                  </button>
+                  {activeSharedInvites.map((inv) => (
+                    <button
+                      key={inv.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveStorageUid(inv.ownerUid);
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${
+                        targetStorageUid === inv.ownerUid ? 'bg-emerald-600 text-white' : ''
+                      }`}
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{inv.ownerDisplayName} (GV)</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <GlassButton
+                    key={item.id}
+                    variant={activeTab === item.id ? 'primary' : 'subtle'}
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-semibold"
+                  >
+                    <div className="flex items-center justify-between w-full">
+                      <span className="inline-flex items-center gap-2.5">
+                        <Icon className="w-4 h-4" />
+                        {item.label}
+                      </span>
+                      {item.badge ? <span className="font-mono text-xs">{item.badge}</span> : null}
+                    </div>
+                  </GlassButton>
+                );
+              })}
+              <div className="flex gap-2 pt-2 border-t border-slate-200/50 dark:border-slate-700/50">
+                <GlassButton
+                  onClick={() =>
+                    void handleUpdateSettings({
+                      theme: storage.settings.theme === 'light' ? 'dark' : 'light',
+                    })
+                  }
+                  className="flex-1 min-h-[42px] rounded-xl text-xs font-semibold"
+                >
+                  {storage.settings.theme === 'light'
+                    ? tr(lang, 'Giao diện tối', 'Dark Mode')
+                    : tr(lang, 'Giao diện sáng', 'Light Mode')}
+                </GlassButton>
+                <GlassButton
+                  onClick={() =>
+                    void handleUpdateSettings({
+                      lang: storage.settings.lang === 'vi' ? 'en' : 'vi',
+                    })
+                  }
+                  className="flex-1 min-h-[42px] rounded-xl text-xs font-semibold"
+                >
+                  {lang === 'vi' ? 'English' : 'Tiếng Việt'}
+                </GlassButton>
+              </div>
+            </div>
+          )}
+        </header>
+
+        {/* Main Scrollable Content */}
+        <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto space-y-4">
+          {/* Pending Gmail Teacher Invitations Banner */}
+          {pendingInvites.length > 0 && (
+            <div className="glass-panel rounded-2xl p-4 border border-amber-400/60 space-y-2.5 no-print">
+              {pendingInvites.map((inv) => (
+                <div key={inv.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                      <ShieldCheck className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs sm:text-sm font-bold">
+                        {tr(
+                          lang,
+                          `${inv.ownerDisplayName} (${inv.ownerEmail}) mời bạn vào kho dữ liệu chung "${inv.className}" với vai trò Giáo viên`,
+                          `${inv.ownerDisplayName} (${inv.ownerEmail}) invited you to shared Storage "${inv.className}" as Teacher`
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        {tr(
+                          lang,
+                          'Chấp nhận để truy cập chung danh sách học sinh, phiên đo, đồ thị & cảnh báo.',
+                          'Accept to collaborate on shared profiles, sessions, charts & alerts.'
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <GlassButton
+                      variant="emerald"
+                      onClick={() => void handleAcceptInvite(inv)}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap"
+                    >
+                      <UserCheck className="w-3.5 h-3.5" />
+                      <span>{tr(lang, 'Chấp nhận làm Giáo viên', 'Accept as Teacher')}</span>
+                    </GlassButton>
+                    <GlassButton
+                      onClick={() => void handleDeclineOrLeaveInvite(inv)}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-medium text-rose-600 dark:text-rose-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>{tr(lang, 'Từ chối', 'Decline')}</span>
+                    </GlassButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Active Shared Teacher Context Strip */}
+          {currentRole === 'teacher' && activeSharedInvite && (
+            <div className="glass-subtle rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border border-emerald-400/50 no-print">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-emerald-700 dark:text-emerald-300">
+                <UserCheck className="w-4 h-4 shrink-0" />
+                <span>
+                  {tr(
+                    lang,
+                    `Đang xem kho dữ liệu chung của ${activeSharedInvite.ownerDisplayName} (${activeSharedInvite.ownerEmail}) · Vai trò: Giáo viên`,
+                    `Viewing ${activeSharedInvite.ownerDisplayName}'s (${activeSharedInvite.ownerEmail}) Shared Storage · Role: Teacher`
+                  )}
+                </span>
+              </div>
+              <GlassButton
+                onClick={() => setActiveStorageUid(user.uid)}
+                className="min-h-[34px] px-3 py-1 rounded-xl text-xs font-semibold whitespace-nowrap"
+              >
+                {tr(lang, 'Về kho của tôi', 'Back to My Storage')}
+              </GlassButton>
+            </div>
+          )}
+
+          {(activeTab === 'camera' || cameraRunning) && (
+            <div className={activeTab === 'camera' ? '' : 'hidden'}>
+              <CameraView
+                storage={storage}
+                selectedStudentId={selectedStudentId}
+                onSelectStudent={setSelectedStudentId}
+                onAddStudent={handleAddStudentByName}
+                onAutoRegisterPerson={handleAutoRegisterPerson}
+                onRenameStudent={handleRenameStudent}
+                onSaveFaceSignatures={handleSaveFaceSignatures}
+                onEnrichFaceSignature={handleEnrichFaceSignature}
+                onTriggerFiveEpisodeAlert={handleTriggerFiveEpisodeAlert}
+                onTriggerObjectDistractionAlert={handleTriggerObjectDistractionAlert}
+                onUpsertObjectDetection={handleUpsertObjectDetection}
+                onMarkObjectsExited={handleMarkObjectsExited}
+                onCommitMultiSessions={handleCommitMultiSessions}
+                onChangeContext={handleCameraChangeContext}
+                onToggleSound={handleToggleSound}
+                onUpdateCameraSettings={handleUpdateCameraSettings}
+                onLiveSeiChange={handleLiveSeiChange}
+                onLiveTimelineSample={handleLiveTimelineSample}
+              />
+            </div>
+          )}
+
+          {activeTab !== 'camera' && (
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeTab}
+                initial={reducedMotion ? false : { opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reducedMotion ? undefined : { opacity: 0, y: -6 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              >
+                <Suspense fallback={<SkeletonView label={tr(lang, 'Đang tải mô-đun...', 'Loading module...')} />}>
+                  {activeTab === 'overview' && (
+                    <OverviewView
+                      storage={storage}
+                      cameraRunning={cameraRunning}
+                      liveSei={liveSei}
+                      userDisplayName={userDisplayName}
+                      onNavigate={setActiveTab}
+                      onOpenShare={() => setShareOpen(true)}
+                      onAddStudent={async (name) => {
+                        await handleAddStudentByName(name);
+                      }}
+                    />
+                  )}
+
+                  {activeTab === 'storage' && (
+                    <StorageView
+                      storage={storage}
+                      selectedStudentId={selectedStudentId}
+                      currentRole={currentRole}
+                      activeStorageUid={targetStorageUid}
+                      ownUid={user.uid}
+                      ownEmail={user.email || ''}
+                      activeSharedInvite={activeSharedInvite}
+                      sentInvites={sentInvites}
+                      receivedInvites={receivedInvites}
+                      onSwitchStorage={(uid) => setActiveStorageUid(uid)}
+                      onInviteTeacher={handleInviteTeacher}
+                      onRevokeInvite={handleRevokeInvite}
+                      onAcceptInvite={handleAcceptInvite}
+                      onDeclineOrLeaveInvite={handleDeclineOrLeaveInvite}
+                      onSelectStudent={setSelectedStudentId}
+                      onUpdateStudent={handleUpdateStudent}
+                      onAddStudent={handleAddStudentByName}
+                      onResetPersonHabits={handleResetPersonHabits}
+                      onDeleteObject={handleDeleteObject}
+                      onImportSnapshot={handleImportSnapshot}
+                      onForceSync={handleForceSync}
+                      onRefreshBotEval={(studentId) => syncBotEvaluations(studentId, true)}
+                      syncing={syncing}
+                    />
+                  )}
+
+                  {activeTab === 'students' && (
+                    <StudentsView
+                      storage={storage}
+                      canDelete={currentRole === 'owner'}
+                      onAddStudentObj={handleAddStudentObj}
+                      onUpdateStudent={handleUpdateStudent}
+                      onDeleteStudent={handleDeleteStudent}
+                      onImportStudentsCsv={handleImportStudentsCsv}
+                    />
+                  )}
+
+                  {activeTab === 'analysis' && (
+                    <AnalysisView
+                      storage={storage}
+                      selectedStudentId={selectedStudentId}
+                      liveStreamSeries={liveStreamSeries}
+                      onSelectStudent={setSelectedStudentId}
+                      onRunBotSync={(targetId) => syncBotEvaluations(targetId, true)}
+                    />
+                  )}
+
+                  {activeTab === 'alerts' && (
+                    <AlertsView
+                      storage={storage}
+                      onMarkAllSeen={handleMarkAllSeen}
+                      onMarkOneSeen={handleMarkOneSeen}
+                      onImportSnapshot={handleImportSnapshot}
+                    />
+                  )}
+
+                  {activeTab === 'reports' && (
+                    <ReportsView
+                      storage={storage}
+                      onImportSnapshot={handleImportSnapshot}
+                    />
+                  )}
+
+                  {activeTab === 'settings' && (
+                    <SettingsBenchmarkView
+                      storage={storage}
+                      publicUrl={publicUrl}
+                      wallpaperPrefs={wallpaperPrefs}
+                      onUpdateWallpaper={handleUpdateWallpaper}
+                      onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
+                      onOpenShare={() => setShareOpen(true)}
+                    />
+                  )}
+                </Suspense>
+              </motion.div>
+            </AnimatePresence>
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Bottom Thumb Navigation */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 glass-panel border-t border-white/50 dark:border-white/10 h-16 px-2 grid grid-cols-5 items-center no-print"
+      >
+        {mobileBottomItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl transition-transform active:scale-95 relative ${
+                active ? 'text-indigo-600 dark:text-indigo-400 font-bold' : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Icon className="w-5 h-5" />
+              <span className="text-[10px] tracking-tight truncate max-w-full px-1">
+                {item.label}
+              </span>
+              {item.badge !== undefined && item.badge > 0 && (
+                <span className="absolute top-1 right-3 text-[10px] font-mono font-bold text-rose-600">
+                  {item.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {shareOpen && (
+        <Suspense fallback={null}>
+          <PublicLinkModal
+            open={shareOpen}
+            onClose={() => setShareOpen(false)}
+            publicUrl={publicUrl}
+            lang={lang}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}

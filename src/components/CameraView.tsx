@@ -1,0 +1,3265 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  FaceLandmarker,
+  FilesetResolver,
+  HandLandmarker,
+  ImageClassifier,
+  ObjectDetector,
+} from '@mediapipe/tasks-vision';
+import {
+  AlertTriangle,
+  Bell,
+  Box,
+  Camera,
+  Check,
+  Edit3,
+  Eye,
+  FlipHorizontal,
+  Mic,
+  MicOff,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  ScanFace,
+  Sliders,
+  Smartphone,
+  Sparkles,
+  Square,
+  UserCheck,
+  UserPlus,
+  Users,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type {
+  AlertRecord,
+  ClassContextId,
+  LiveDetectedObject,
+  LiveFaceMetrics,
+  MeasurementSession,
+  StorageSnapshot,
+  StudentProfile,
+} from '../types';
+import { CONTEXT_LABELS, SENSITIVITY_NAMES, tr } from '../lib/i18n';
+import { playAlertBeep } from '../lib/storageClient';
+import {
+  PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES,
+  extractStudyItemFromImageNet,
+  extractUniversalImageNetObject,
+  formatPhoneLabelWithSide,
+  getDistractorGroupVi,
+  isDistractorObject,
+  isPhoneObject,
+  isStudyAllowedObject,
+  normalizeObjectCategory,
+  resolveHybridObjectCategory,
+  toObjectStorageKey,
+  translateObjectLabelVi,
+} from '../lib/objectLabels';
+import { analyzePhoneSurfaceSignals } from '../lib/phoneSurfaceAnalyzer';
+import {
+  assignFacesOneToOne,
+  computeCentroidSignature,
+  computeMar,
+  computeSignatureDistance,
+  drawFaceOverlay,
+  evaluateEyeClosure,
+  evaluateHeadDown,
+  evaluateYawnHold,
+  extractFaceSignature,
+  findAnyMatchingStudent,
+  generateSimulatedFace,
+  matchFacesToPersistentTracks,
+  scoreFaceMetrics,
+  shouldEnrichStudentSignature,
+  DISTRACTOR_OBJECT_HOLD_TARGET_MS,
+  HEAD_DOWN_HOLD_TARGET_MS,
+  YAWN_HOLD_TARGET_MS,
+  type EyeClosedTrackerState,
+  type HeadDownTrackerState,
+  type LandmarkPoint,
+  type PersistentSpatialTrack,
+  type YawnTrackerState,
+} from '../lib/visionEngine';
+import { GlassButton, GlassCard } from './GlassTouch';
+
+export interface MultiCommitItem {
+  session: MeasurementSession;
+  latestStreak: number;
+  uncommittedDistractions: number;
+}
+
+export interface LiveTimelineSample {
+  label: string;
+  studentId: string;
+  studentName: string;
+  sei: number;
+}
+
+interface CameraViewProps {
+  storage: StorageSnapshot;
+  selectedStudentId: string;
+  onSelectStudent: (id: string) => void;
+  onAddStudent: (name: string) => Promise<StudentProfile>;
+  onAutoRegisterPerson: (suggestedName: string, faceSignatures: number[][]) => Promise<StudentProfile>;
+  onRenameStudent: (studentId: string, nextName: string) => Promise<void>;
+  onSaveFaceSignatures: (studentId: string, signatures: number[][]) => Promise<void>;
+  onEnrichFaceSignature?: (studentId: string, newSig: number[]) => Promise<void>;
+  onTriggerFiveEpisodeAlert: (
+    student: StudentProfile,
+    alert: AlertRecord,
+    nextStreak: number,
+    totalDistractionsDelta: number
+  ) => Promise<void>;
+  onTriggerObjectDistractionAlert?: (
+    student: StudentProfile | null,
+    category: string,
+    labelVi: string,
+    confidence: number
+  ) => Promise<void>;
+  onUpsertObjectDetection?: (payload: {
+    id: string;
+    category: string;
+    labelVi: string;
+    confidence: number;
+    isDistractor: boolean;
+    incrementCount: boolean;
+    currentlyInFrame: boolean;
+  }) => Promise<void>;
+  onMarkObjectsExited?: (objectIds: string[]) => Promise<void>;
+  onCommitMultiSessions: (items: MultiCommitItem[]) => Promise<void>;
+  onChangeContext: (ctx: ClassContextId) => void;
+  onToggleSound: () => void;
+  onUpdateCameraSettings: (patch: Partial<StorageSnapshot['settings']['camera']>) => void;
+  onLiveSeiChange: (sei: number | null, running: boolean) => void;
+  onLiveTimelineSample?: (samples: LiveTimelineSample[]) => void;
+}
+
+interface FaceAccumulator {
+  key: string;
+  studentId: string | null;
+  studentName: string;
+  identitySource: 'face' | 'manual' | 'unknown';
+  blinkCount: number;
+  eyeClosedPrev: boolean;
+  closedFrames: number;
+  totalFrames: number;
+  distractActive: boolean;
+  lastEpisodeAt: number;
+  initialAlertCount: number;
+  streak: number;
+  sessionDistractions: number;
+  committedDistractions: number;
+  alertsTriggered: number;
+  distractorCounts: Record<string, number>;
+  yawn: YawnTrackerState;
+  eyeClosure: EyeClosedTrackerState;
+  headDown: HeadDownTrackerState;
+  samples: { sei: number; ear: number; mar: number; bpm: number; perclos: number; dist: number; ts: number }[];
+}
+
+interface DistractorHoldState {
+  firstSeenMs: number;
+  lastSeenMs: number;
+  latched: boolean;
+  cooldownUntilMs: number;
+  labelVi: string;
+  category: string;
+  maxConf: number;
+}
+
+interface PendingFaceSlot {
+  slotKey: string;
+  trackId: string;
+  cx: number;
+  cy: number;
+  sigs: number[][];
+  lastSigAt: number;
+  creating: boolean;
+  resolvedStudent: StudentProfile | null;
+  acc: FaceAccumulator;
+}
+
+const AGGREGATE_DISTRACT_CODES = new Set(['DROWSY', 'LOOK_AWAY', 'VISUAL_DRIFT', 'PERCLOS_HIGH', 'LOW_VS_PERSONAL']);
+
+function createYawnTracker(): YawnTrackerState {
+  return {
+    openedAtMs: null,
+    lastWideAtMs: 0,
+    latched: false,
+    cooldownUntilMs: 0,
+    yawnCount: 0,
+  };
+}
+
+function createEyeClosureTracker(): EyeClosedTrackerState {
+  return {
+    closedSinceMs: null,
+    latched: false,
+    cooldownUntilMs: 0,
+  };
+}
+
+function createHeadDownTracker(): HeadDownTrackerState {
+  return {
+    bowedSinceMs: null,
+    lastBowedAtMs: 0,
+    latched: false,
+    cooldownUntilMs: 0,
+  };
+}
+
+function toSafeRoi(box: { x: number; y: number; width: number; height: number }, pad = 0.06) {
+  const minSpan = 0.14;
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  const halfW = Math.max(minSpan / 2, box.width / 2 + pad);
+  const halfH = Math.max(minSpan / 2, box.height / 2 + pad);
+  const left = Math.max(0, Math.min(0.88, cx - halfW));
+  const top = Math.max(0, Math.min(0.88, cy - halfH));
+  const right = Math.min(1, Math.max(left + 0.08, cx + halfW));
+  const bottom = Math.min(1, Math.max(top + 0.08, cy + halfH));
+  return { left, top, right, bottom };
+}
+
+function computeHandGripRegions(landmarksList: { x: number; y: number }[][]) {
+  return landmarksList
+    .filter((pts) => pts.length >= 21)
+    .map((pts) => {
+      let minX = 1;
+      let minY = 1;
+      let maxX = 0;
+      let maxY = 0;
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const w = Math.max(0.08, maxX - minX);
+      const h = Math.max(0.08, maxY - minY);
+      const padX = w * 0.45;
+      const padY = h * 0.45;
+      const x = Math.max(0, minX - padX);
+      const y = Math.max(0, minY - padY);
+      return {
+        box: {
+          x,
+          y,
+          width: Math.min(1 - x, w + padX * 2),
+          height: Math.min(1 - y, h + padY * 2),
+        },
+        pinchPoints: [pts[4], pts[8], pts[12]].filter(Boolean),
+      };
+    });
+}
+
+function isBoxNearHandGrip(
+  box: { x: number; y: number; width: number; height: number },
+  handBoxes: ReturnType<typeof computeHandGripRegions>
+): boolean {
+  for (const h of handBoxes) {
+    const x1 = Math.max(box.x, h.box.x);
+    const y1 = Math.max(box.y, h.box.y);
+    const x2 = Math.min(box.x + box.width, h.box.x + h.box.width);
+    const y2 = Math.min(box.y + box.height, h.box.y + h.box.height);
+    const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+    const union = Math.max(1e-5, box.width * box.height + h.box.width * h.box.height - inter);
+    if (inter / union > 0.08) return true;
+    for (const pt of h.pinchPoints) {
+      if (
+        pt.x >= box.x - 0.08 &&
+        pt.x <= box.x + box.width + 0.08 &&
+        pt.y >= box.y - 0.08 &&
+        pt.y <= box.y + box.height + 0.08
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function CameraView({
+  storage,
+  selectedStudentId,
+  onSelectStudent,
+  onAddStudent,
+  onAutoRegisterPerson,
+  onRenameStudent,
+  onSaveFaceSignatures,
+  onEnrichFaceSignature,
+  onTriggerFiveEpisodeAlert,
+  onTriggerObjectDistractionAlert,
+  onUpsertObjectDetection,
+  onMarkObjectsExited,
+  onCommitMultiSessions,
+  onChangeContext,
+  onToggleSound,
+  onUpdateCameraSettings,
+  onLiveSeiChange,
+  onLiveTimelineSample,
+}: CameraViewProps) {
+  const lang = storage.settings.lang;
+  const camCfg = storage.settings.camera;
+  const autoEnrollNew = camCfg.autoEnrollNew ?? true;
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const landmarkerRef = useRef<FaceLandmarker | null>(null);
+  const objectDetectorRef = useRef<ObjectDetector | null>(null);
+  const handLandmarkerRef = useRef<HandLandmarker | null>(null);
+  const imageClassifierRef = useRef<ImageClassifier | null>(null);
+  const rafRef = useRef<number>(0);
+
+  const [mode, setMode] = useState<'idle' | 'webcam' | 'simulation'>('idle');
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [statusMsg, setStatusMsg] = useState<string>(
+    tr(
+      lang,
+      'Sẵn sàng. Bấm Mở Camera hoặc Mô phỏng — độ nhạy cao, khóa 1 người 1 tên, nhận diện tách biệt đồ vật YOLO và cảnh báo cúi đầu >10s.',
+      'Ready. Start Camera or Simulation — high sensitivity, strict 1-to-1 face lock, distinct YOLO object tracking, and >10s head-down alert.'
+    )
+  );
+  const [loadingModel, setLoadingModel] = useState(false);
+  const [yoloReady, setYoloReady] = useState(false);
+  const [devices, setDevices] = useState<{ deviceId: string; label: string }[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+
+  // Toggles (shortcuts F, Y, O, G, H, N, V)
+  const [showBox, setShowBox] = useState(false);
+  const [showPersonBox, setShowPersonBox] = useState(true);
+  const [showObjects, setShowObjects] = useState(true);
+  const [showNumbersOnFrame, setShowNumbersOnFrame] = useState(false);
+  const [enhanceLight, setEnhanceLight] = useState(true);
+  const [hideColumn, setHideColumn] = useState(false);
+  const [activeFaceIdx, setActiveFaceIdx] = useState(0);
+
+  // Per-track manual overrides (keyed by persistent trackId, NOT raw array index)
+  const [trackAssignments, setTrackAssignments] = useState<Record<string, string>>({});
+
+  // Inline rename for auto-registered or existing live people
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  // Inline Add Person modal (no window.prompt)
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [newPersonName, setNewPersonName] = useState('');
+  const [addingPerson, setAddingPerson] = useState(false);
+
+  // Roll Call & Measured Count
+  const [rollCallOn, setRollCallOn] = useState(false);
+  const [rollCallExpected, setRollCallExpected] = useState(1);
+  const [measuredCount, setMeasuredCount] = useState(0);
+
+  // Live metrics, objects & history
+  const [liveList, setLiveList] = useState<LiveFaceMetrics[]>([]);
+  const [liveObjects, setLiveObjects] = useState<LiveDetectedObject[]>([]);
+  const [simProps, setSimProps] = useState<{
+    phone: boolean;
+    phoneBack: boolean;
+    toy: boolean;
+    beauty: boolean;
+    headDown: boolean;
+    book: boolean;
+    pen: boolean;
+    laptop: boolean;
+  }>({
+    phone: false,
+    phoneBack: false,
+    toy: false,
+    beauty: false,
+    headDown: false,
+    book: true,
+    pen: true,
+    laptop: true,
+  });
+  const [fps, setFps] = useState(0);
+  const [seiHistory, setSeiHistory] = useState<number[]>([]);
+  const [simFaceCount, setSimFaceCount] = useState(2);
+  const [showSettingsPanel, setShowSettingsPanel] = useState(false);
+  const [savingSnapshot, setSavingSnapshot] = useState(false);
+
+  // Face learning (4s)
+  const [learningState, setLearningState] = useState<{ active: boolean; got: number; target: number }>({
+    active: false,
+    got: 0,
+    target: 14,
+  });
+  const learningSamplesRef = useRef<number[][]>([]);
+  const learningEndRef = useRef<number>(0);
+
+  // Voice commands
+  const [listeningVoice, setListeningVoice] = useState(false);
+  const [lastHeardVoice, setLastHeardVoice] = useState('');
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+
+  // Per-person strict 1-to-1 accumulators & persistent spatial tracks
+  const startedAtRef = useRef<string>('');
+  const calibrationFramesRef = useRef<number>(0);
+  const fpsTimestampsRef = useRef<number[]>([]);
+  const lastSampleSecRef = useRef<number>(0);
+  const lastUiSyncRef = useRef<number>(0);
+  const lastFaceCountUiRef = useRef<number>(0);
+  const lastBrightnessProbeRef = useRef<number>(0);
+  const lastBrightnessValRef = useRef<number>(128);
+  const lastSharpnessValRef = useRef<number>(26);
+  const lastObjectRunRef = useRef<number>(0);
+  const lastHandStudyRunRef = useRef<number>(0);
+  const latestHandBoxesRef = useRef<ReturnType<typeof computeHandGripRegions>>([]);
+  const cachedClassifierStudyRef = useRef<{ item: LiveDetectedObject; expiresAt: number }[]>([]);
+  const latestObjectsRef = useRef<LiveDetectedObject[]>([]);
+  const distractorHoldRef = useRef<Map<string, DistractorHoldState>>(new Map());
+  const activeObjectTrackerRef = useRef<
+    Map<
+      string,
+      {
+        lastSeenMs: number;
+        maxConf: number;
+        lastSyncedMs: number;
+        category: string;
+        labelVi: string;
+        isDistractor: boolean;
+      }
+    >
+  >(new Map());
+  const lastEnrichAtRef = useRef<Record<string, number>>({});
+
+  const perFaceRef = useRef<Record<string, FaceAccumulator>>({});
+  const prevTracksRef = useRef<PersistentSpatialTrack[]>([]);
+  const trackSeqRef = useRef<number>(1);
+  const pendingSlotsRef = useRef<PendingFaceSlot[]>([]);
+  const recentCreatedRef = useRef<{ student: StudentProfile; sig: number[]; at: number }[]>([]);
+  const autoSeqRef = useRef<number>(1);
+  const [distractionBanner, setDistractionBanner] = useState<string>('');
+  const [distractorObjectBanner, setDistractorObjectBanner] = useState<string>('');
+
+  const propsRef = useRef({
+    storage,
+    selectedStudentId,
+    trackAssignments,
+    showBox,
+    showPersonBox,
+    showObjects,
+    showNumbersOnFrame,
+    enhanceLight,
+    activeFaceIdx,
+    simFaceCount,
+    simProps,
+    facingMode,
+    mode,
+  });
+  propsRef.current = {
+    storage,
+    selectedStudentId,
+    trackAssignments,
+    showBox,
+    showPersonBox,
+    showObjects,
+    showNumbersOnFrame,
+    enhanceLight,
+    activeFaceIdx,
+    simFaceCount,
+    simProps,
+    facingMode,
+    mode,
+  };
+
+  const primaryMetric = liveList[activeFaceIdx] || liveList[0] || null;
+
+  useEffect(() => {
+    onLiveSeiChange(primaryMetric ? primaryMetric.sei : null, mode !== 'idle');
+  }, [primaryMetric, mode, onLiveSeiChange]);
+
+  const syncDetectedObjectsState = useCallback(
+    (detected: LiveDetectedObject[], now: number) => {
+      const tracker = activeObjectTrackerRef.current;
+
+      // Deduplicate by object key within same frame (keep highest confidence)
+      const bestPerKey = new Map<string, LiveDetectedObject>();
+      for (const d of detected) {
+        const prev = bestPerKey.get(d.key);
+        if (!prev || d.confidence > prev.confidence) {
+          bestPerKey.set(d.key, d);
+        }
+      }
+
+      for (const [key, obj] of bestPerKey.entries()) {
+        const existingTrack = tracker.get(key);
+        if (!existingTrack) {
+          tracker.set(key, {
+            lastSeenMs: now,
+            maxConf: obj.confidence,
+            lastSyncedMs: now,
+            category: obj.category,
+            labelVi: obj.labelVi,
+            isDistractor: obj.isDistractor,
+          });
+          if (onUpsertObjectDetection) {
+            void onUpsertObjectDetection({
+              id: key,
+              category: obj.category,
+              labelVi: obj.labelVi,
+              confidence: obj.confidence,
+              isDistractor: obj.isDistractor,
+              incrementCount: true,
+              currentlyInFrame: true,
+            });
+          }
+        } else {
+          existingTrack.lastSeenMs = now;
+          existingTrack.maxConf = Math.max(existingTrack.maxConf, obj.confidence);
+          if (now - existingTrack.lastSyncedMs >= 12000 && onUpsertObjectDetection) {
+            existingTrack.lastSyncedMs = now;
+            void onUpsertObjectDetection({
+              id: key,
+              category: obj.category,
+              labelVi: obj.labelVi,
+              confidence: existingTrack.maxConf,
+              isDistractor: obj.isDistractor,
+              incrementCount: false,
+              currentlyInFrame: true,
+            });
+          }
+        }
+      }
+
+      // Check exited objects (1.6s hysteresis so 1-2 missed frames don't flicker)
+      const exitedKeys: string[] = [];
+      for (const [key, info] of tracker.entries()) {
+        if (!bestPerKey.has(key) && now - info.lastSeenMs >= 1600) {
+          exitedKeys.push(key);
+        }
+      }
+      if (exitedKeys.length > 0) {
+        exitedKeys.forEach((k) => tracker.delete(k));
+        if (onMarkObjectsExited) {
+          void onMarkObjectsExited(exitedKeys);
+        }
+      }
+    },
+    [onMarkObjectsExited, onUpsertObjectDetection]
+  );
+
+  const buildCommitItems = useCallback((resetSamplesAfter: boolean): MultiCommitItem[] => {
+    const currentMode = propsRef.current.mode;
+    const stSnapshot = propsRef.current.storage;
+    const items: MultiCommitItem[] = [];
+    const endedAt = new Date().toISOString();
+    const durationMin = Math.max(
+      1,
+      Math.round((Date.now() - new Date(startedAtRef.current || Date.now()).getTime()) / 60000)
+    );
+
+    const knownStudentsMap = new Map<string, StudentProfile>();
+    stSnapshot.students.forEach((s) => knownStudentsMap.set(s.id, s));
+    recentCreatedRef.current.forEach((r) => {
+      if (!knownStudentsMap.has(r.student.id)) knownStudentsMap.set(r.student.id, r.student);
+    });
+
+    Object.values(perFaceRef.current).forEach((acc) => {
+      if (!acc.studentId || acc.samples.length === 0) return;
+      const student = knownStudentsMap.get(acc.studentId);
+      if (!student) return;
+
+      const samples = acc.samples;
+      const avg = (fn: (x: (typeof samples)[0]) => number) =>
+        samples.reduce((s, item) => s + fn(item), 0) / samples.length;
+      const seiArr = samples.map((s) => s.sei);
+      const step = Math.max(1, Math.floor(samples.length / 10));
+      const series = samples
+        .filter((_, i) => i % step === 0)
+        .slice(0, 12)
+        .map((s, idx) => ({ minute: idx + 1, sei: s.sei }));
+
+      const uncommitted = Math.max(0, acc.sessionDistractions - acc.committedDistractions);
+      const distractorEntries = Object.entries(acc.distractorCounts || {});
+      const distractorNote =
+        distractorEntries.length > 0
+          ? ` · Vật gây mất TT: ${distractorEntries.map(([name, cnt]) => `${name} (${cnt}x)`).join(', ')}`
+          : '';
+      const session: MeasurementSession = {
+        id: `SES_${Date.now()}_${student.id}`.slice(0, 64),
+        studentId: student.id,
+        studentName: student.name,
+        className: stSnapshot.settings.className,
+        startedAt: startedAtRef.current || endedAt,
+        endedAt,
+        durationMin,
+        validMin: Math.max(1, Math.round(durationMin * 0.9)),
+        avgSei: Math.round(avg((s) => s.sei)),
+        minSei: Math.min(...seiArr),
+        maxSei: Math.max(...seiArr),
+        avgEar: Number(avg((s) => s.ear).toFixed(3)),
+        avgMar: Number(avg((s) => s.mar).toFixed(3)),
+        avgBpm: Math.round(avg((s) => s.bpm)),
+        perclos: Number(avg((s) => s.perclos).toFixed(3)),
+        avgDistanceCm: Math.round(avg((s) => s.dist)),
+        distractionsInSession: uncommitted,
+        alertsTriggered: acc.alertsTriggered,
+        context: stSnapshot.classContext,
+        identitySource:
+          currentMode === 'simulation'
+            ? 'sim'
+            : acc.identitySource === 'face'
+              ? 'face'
+              : 'manual',
+        series,
+        notes: `Đo 1-1 (${samples.length} mẫu) · ${uncommitted} mất tập trung (${acc.yawn.yawnCount} ngáp >=0.5s, ${acc.alertsTriggered} cảnh báo mốc 5)${distractorNote}.`.slice(0, 500),
+      };
+
+      items.push({
+        session,
+        latestStreak: acc.streak,
+        uncommittedDistractions: uncommitted,
+      });
+
+      if (resetSamplesAfter) {
+        acc.samples = [];
+        acc.committedDistractions = acc.sessionDistractions;
+        acc.alertsTriggered = 0;
+        acc.distractorCounts = {};
+      }
+    });
+
+    if (resetSamplesAfter && items.length > 0) {
+      startedAtRef.current = endedAt;
+    }
+    return items;
+  }, []);
+
+  const saveSnapshotNow = async () => {
+    if (savingSnapshot || mode === 'idle') return;
+    setSavingSnapshot(true);
+    try {
+      const items = buildCommitItems(true);
+      if (items.length > 0) {
+        await onCommitMultiSessions(items);
+        setStatusMsg(
+          tr(
+            lang,
+            `Đã lưu mốc ${items.length} hồ sơ vào Storage & Biểu đồ (${items.map((i) => `${i.session.studentName}: SEI ${i.session.avgSei}`).join(', ')}). Camera vẫn tiếp tục đo.`,
+            `Saved snapshot for ${items.length} profile(s) to Storage & Charts. Live tracking continues.`
+          )
+        );
+      } else {
+        setStatusMsg(
+          tr(
+            lang,
+            'Đang ổn định nhận diện khuôn mặt — đợi thêm vài giây rồi bấm Lưu mốc ngay.',
+            'Stabilizing face recognition — wait a couple seconds and try Save Snapshot again.'
+          )
+        );
+      }
+    } finally {
+      setSavingSnapshot(false);
+    }
+  };
+
+  const stopAll = useCallback(
+    async (commit = true) => {
+      cancelAnimationFrame(rafRef.current);
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+
+      // Mark any live objects in frame as exited in Cloud Storage
+      const remainingObjKeys = Array.from(activeObjectTrackerRef.current.keys());
+      activeObjectTrackerRef.current.clear();
+      distractorHoldRef.current.clear();
+      latestHandBoxesRef.current = [];
+      cachedClassifierStudyRef.current = [];
+      latestObjectsRef.current = [];
+      setLiveObjects([]);
+      if (remainingObjKeys.length > 0 && onMarkObjectsExited) {
+        void onMarkObjectsExited(remainingObjKeys);
+      }
+
+      const stSnapshot = propsRef.current.storage;
+
+      if (commit) {
+        const items = buildCommitItems(false);
+        if (items.length > 0) {
+          await onCommitMultiSessions(items);
+          setStatusMsg(
+            tr(
+              lang,
+              `Đã lưu đồng thời ${items.length} hồ sơ riêng biệt vào Storage (${items.map((i) => `${i.session.studentName}: SEI ${i.session.avgSei}`).join(', ')}).`,
+              `Saved ${items.length} distinct profiles simultaneously into Storage.`
+            )
+          );
+        } else if (stSnapshot.students.length === 0) {
+          setStatusMsg(
+            tr(
+              lang,
+              'Chưa phát hiện đủ khung hình khuôn mặt để lưu hồ sơ mới vào Storage.',
+              'Not enough face frames detected yet to save a new profile.'
+            )
+          );
+        }
+      }
+
+      perFaceRef.current = {};
+      prevTracksRef.current = [];
+      pendingSlotsRef.current = [];
+      recentCreatedRef.current = [];
+      calibrationFramesRef.current = 0;
+      setMeasuredCount(0);
+      setLearningState({ active: false, got: 0, target: 14 });
+      setLiveList([]);
+      setMode('idle');
+    },
+    [buildCommitItems, lang, onCommitMultiSessions, onMarkObjectsExited]
+  );
+
+  useEffect(() => {
+    return () => {
+      cancelAnimationFrame(rafRef.current);
+      if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
+      if (landmarkerRef.current) {
+        try {
+          landmarkerRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (objectDetectorRef.current) {
+        try {
+          objectDetectorRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (handLandmarkerRef.current) {
+        try {
+          handLandmarkerRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (imageClassifierRef.current) {
+        try {
+          imageClassifierRef.current.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  const processFrameLandmarks = useCallback(
+    (
+      faces: LandmarkPoint[][],
+      jawOpenScores: (number | null)[],
+      detectedObjects: LiveDetectedObject[],
+      width: number,
+      height: number,
+      brightness: number,
+      sharpness: number,
+      now: number
+    ) => {
+      const {
+        storage: st,
+        selectedStudentId: selId,
+        trackAssignments: tAssignments,
+        showBox: boxOn,
+        showPersonBox: personOn,
+        showObjects: objsOn,
+        showNumbersOnFrame: numOn,
+        activeFaceIdx: activeIdx,
+        facingMode: fMode,
+        mode: currentMode,
+      } = propsRef.current;
+
+      calibrationFramesRef.current += 1;
+      fpsTimestampsRef.current.push(now);
+      while (fpsTimestampsRef.current.length && now - fpsTimestampsRef.current[0] > 1000) {
+        fpsTimestampsRef.current.shift();
+      }
+
+      const elapsedMin = Math.max(0.15, (now - new Date(startedAtRef.current || now).getTime()) / 60000);
+      const shouldEnrollNew = st.settings.camera.autoEnrollNew ?? true;
+
+      // Merge Firestore students with any locally just-created profiles not yet echoed by snapshot
+      recentCreatedRef.current = recentCreatedRef.current.filter(
+        (r) => Date.now() - r.at < 15000 && !st.students.some((s) => s.id === r.student.id)
+      );
+      const combinedStudents: StudentProfile[] = [
+        ...st.students,
+        ...recentCreatedRef.current.map((r) => r.student),
+      ];
+
+      // Purge resolved pending slots once confirmed in st.students
+      pendingSlotsRef.current = pendingSlotsRef.current.filter((slot) => {
+        if (slot.resolvedStudent && st.students.some((s) => s.id === slot.resolvedStudent?.id)) {
+          return false;
+        }
+        return true;
+      });
+
+      // 1. Assign persistent spatial Track IDs before identity matching
+      const { faceTrackIds, bounds, sigs } = matchFacesToPersistentTracks({
+        faces,
+        prevTracks: prevTracksRef.current,
+        now,
+        nextTrackIdFn: () => `trk_${trackSeqRef.current++}`,
+      });
+
+      // 2. Handle manual 4s face re-calibration if requested
+      const learnIdx = Math.min(activeIdx, Math.max(0, faces.length - 1));
+      const learnFacePts = faces[learnIdx] || faces[0];
+      const learnTrackId = faceTrackIds[learnIdx] || '';
+      const learningTargetStudent =
+        st.students.find((s) => s.id === (tAssignments[learnTrackId] || selId)) || null;
+      if (learningSamplesRef.current.length < 14 && learningEndRef.current > now && learnFacePts) {
+        const sig = extractFaceSignature(learnFacePts);
+        if (sig) {
+          learningSamplesRef.current.push(sig);
+          setLearningState({ active: true, got: learningSamplesRef.current.length, target: 14 });
+          if (learningSamplesRef.current.length >= 14 || now >= learningEndRef.current - 50) {
+            if (learningTargetStudent) {
+              void onSaveFaceSignatures(learningTargetStudent.id, learningSamplesRef.current.slice(0, 14));
+              setStatusMsg(
+                tr(
+                  lang,
+                  `Đã học ${learningSamplesRef.current.length} mẫu khuôn mặt cho ${learningTargetStudent.name} và lưu vào Storage.`,
+                  `Learned ${learningSamplesRef.current.length} face samples for ${learningTargetStudent.name} in Storage.`
+                )
+              );
+            }
+            learningEndRef.current = 0;
+            setLearningState({ active: false, got: 0, target: 14 });
+          }
+        }
+      } else if (learningEndRef.current > 0 && now >= learningEndRef.current) {
+        if (learningTargetStudent && learningSamplesRef.current.length > 0) {
+          void onSaveFaceSignatures(learningTargetStudent.id, learningSamplesRef.current);
+        }
+        learningEndRef.current = 0;
+        setLearningState({ active: false, got: 0, target: 14 });
+      }
+
+      const shouldSampleThisTick = now - lastSampleSecRef.current >= 1000;
+      if (shouldSampleThisTick) {
+        lastSampleSecRef.current = now;
+      }
+
+      // 3. STRICT 1-TO-1 GLOBAL FACE ASSIGNMENT — ZERO DUPLICATES, ZERO SWAPPING
+      const baseAssignments = assignFacesOneToOne({
+        faces,
+        faceTrackIds,
+        bounds,
+        sigs,
+        students: combinedStudents,
+        manualOverridesByTrack: tAssignments,
+        prevTracks: prevTracksRef.current,
+        allowAutoId: st.settings.camera.autoId,
+      });
+
+      const usedIdsInFrame = new Set<string>();
+      baseAssignments.forEach((a) => {
+        if (a.student) usedIdsInFrame.add(a.student.id);
+      });
+
+      const prevTrackMap = new Map<string, PersistentSpatialTrack>();
+      prevTracksRef.current.forEach((t) => prevTrackMap.set(t.trackId, t));
+
+      const nextTracks: PersistentSpatialTrack[] = [];
+      const claimedSlotKeys = new Set<string>();
+
+      const activeAccumulators: FaceAccumulator[] = [];
+      const metricsList: LiveFaceMetrics[] = faces.map((pts, idx) => {
+        const assign = baseAssignments[idx];
+        const trackId = assign.trackId;
+        const b = bounds[idx];
+        const sig = assign.sig;
+        let matchedStudent: StudentProfile | null = assign.student;
+        let idSource: 'face' | 'manual' | 'unknown' = assign.identitySource;
+        let activeAcc: FaceAccumulator;
+
+        const createAcc = (key: string, student: StudentProfile | null, src: 'face' | 'manual' | 'unknown'): FaceAccumulator => ({
+          key,
+          studentId: student?.id ?? null,
+          studentName: student?.name ?? tr(lang, 'Đang ổn định khuôn mặt...', 'Stabilizing face...'),
+          identitySource: src,
+          blinkCount: 0,
+          eyeClosedPrev: false,
+          closedFrames: 0,
+          totalFrames: 0,
+          distractActive: false,
+          lastEpisodeAt: 0,
+          initialAlertCount: student?.stats.alertCount ?? 0,
+          streak: student?.stats.distractionStreak ?? 0,
+          sessionDistractions: 0,
+          committedDistractions: 0,
+          alertsTriggered: 0,
+          distractorCounts: {},
+          yawn: createYawnTracker(),
+          eyeClosure: createEyeClosureTracker(),
+          headDown: createHeadDownTracker(),
+          samples: [],
+        });
+
+        if (matchedStudent) {
+          const accKey = matchedStudent.id;
+          if (!perFaceRef.current[accKey]) {
+            perFaceRef.current[accKey] = createAcc(accKey, matchedStudent, idSource);
+          }
+          activeAcc = perFaceRef.current[accKey];
+          activeAcc.studentId = matchedStudent.id;
+          activeAcc.studentName = matchedStudent.name;
+          activeAcc.identitySource = idSource;
+
+          const prevTr = prevTrackMap.get(trackId);
+          const nextStreak = prevTr?.studentId === matchedStudent.id ? (prevTr.lockStreak || 0) + 1 : 1;
+          nextTracks.push({
+            trackId,
+            cx: b.cx,
+            cy: b.cy,
+            size: b.size,
+            lastSeenAt: now,
+            studentId: matchedStudent.id,
+            lockStreak: nextStreak,
+            lastSig: sig,
+          });
+
+          // Gently enrich existing student profile with diverse angles (1 person = 1 enriched profile, max 14 samples)
+          if (
+            onEnrichFaceSignature &&
+            sig &&
+            idSource === 'face' &&
+            assign.confidenceDist <= 0.125 &&
+            nextStreak >= 10 &&
+            now - (lastEnrichAtRef.current[matchedStudent.id] || 0) > 12000 &&
+            shouldEnrichStudentSignature(sig, matchedStudent)
+          ) {
+            lastEnrichAtRef.current[matchedStudent.id] = now;
+            void onEnrichFaceSignature(matchedStudent.id, sig);
+          }
+        } else {
+          // Unrecognized face: bind to persistent track slot and strictly verify uniqueness before registering
+          let slot: PendingFaceSlot | null = null;
+          let bestSlotDist = Infinity;
+          for (const candidate of pendingSlotsRef.current) {
+            if (claimedSlotKeys.has(candidate.slotKey)) continue;
+            if (candidate.resolvedStudent && usedIdsInFrame.has(candidate.resolvedStudent.id)) continue;
+            if (candidate.trackId === trackId) {
+              slot = candidate;
+              break;
+            }
+            const spDist = Math.hypot(candidate.cx - b.cx, candidate.cy - b.cy);
+            const sigMatch =
+              sig && candidate.sigs.length > 0
+                ? computeSignatureDistance(sig, candidate.sigs[0]) < 0.15
+                : false;
+            if ((spDist < 0.12 || sigMatch) && spDist < bestSlotDist) {
+              bestSlotDist = spDist;
+              slot = candidate;
+            }
+          }
+
+          if (!slot) {
+            const slotKey = `pending_${trackId}_${Date.now()}`;
+            const existingNums = combinedStudents
+              .map((s) => {
+                const m = /#(\d+)/.exec(s.name);
+                return m ? Number(m[1]) : 0;
+              })
+              .filter((n) => n > 0);
+            const maxNum = Math.max(0, ...existingNums, autoSeqRef.current - 1);
+            autoSeqRef.current = maxNum + 2;
+            const tempNum = maxNum + 1;
+
+            slot = {
+              slotKey,
+              trackId,
+              cx: b.cx,
+              cy: b.cy,
+              sigs: [],
+              lastSigAt: 0,
+              creating: false,
+              resolvedStudent: null,
+              acc: createAcc(slotKey, null, 'unknown'),
+            };
+            slot.acc.studentName = tr(lang, `Đang quét người mới #${tempNum}`, `Scanning New #${tempNum}`);
+            pendingSlotsRef.current.push(slot);
+          }
+
+          claimedSlotKeys.add(slot.slotKey);
+          slot.trackId = trackId;
+          slot.cx = b.cx;
+          slot.cy = b.cy;
+
+          if (slot.resolvedStudent && !usedIdsInFrame.has(slot.resolvedStudent.id)) {
+            matchedStudent = slot.resolvedStudent;
+            idSource = 'face';
+            usedIdsInFrame.add(matchedStudent.id);
+            activeAcc = perFaceRef.current[matchedStudent.id] || slot.acc;
+            activeAcc.studentId = matchedStudent.id;
+            activeAcc.studentName = matchedStudent.name;
+            activeAcc.identitySource = 'face';
+            perFaceRef.current[matchedStudent.id] = activeAcc;
+            nextTracks.push({
+              trackId,
+              cx: b.cx,
+              cy: b.cy,
+              size: b.size,
+              lastSeenAt: now,
+              studentId: matchedStudent.id,
+              lockStreak: 2,
+              lastSig: sig,
+            });
+          } else {
+            activeAcc = slot.acc;
+            nextTracks.push({
+              trackId,
+              cx: b.cx,
+              cy: b.cy,
+              size: b.size,
+              lastSeenAt: now,
+              studentId: null,
+              lockStreak: 0,
+              lastSig: sig,
+            });
+
+            if (shouldEnrollNew && sig && !slot.creating && now - slot.lastSigAt >= 90) {
+              slot.sigs.push(sig);
+              slot.lastSigAt = now;
+
+              if (slot.sigs.length >= 12) {
+                const centroid = computeCentroidSignature(slot.sigs) || sig;
+
+                // Anti-duplicate guard 1: check against ALL stored profiles in Storage
+                const existingMatch = findAnyMatchingStudent(centroid, combinedStudents, 0.175);
+                // Anti-duplicate guard 2: check against just-created profiles in recentCreatedRef
+                const recentMatch = recentCreatedRef.current.find(
+                  (r) => computeSignatureDistance(centroid, r.sig) <= 0.175
+                );
+
+                const duplicateProfile = existingMatch?.student || recentMatch?.student || null;
+
+                if (duplicateProfile) {
+                  if (!usedIdsInFrame.has(duplicateProfile.id)) {
+                    slot.resolvedStudent = duplicateProfile;
+                    matchedStudent = duplicateProfile;
+                    idSource = 'face';
+                    usedIdsInFrame.add(matchedStudent.id);
+                    activeAcc.studentId = matchedStudent.id;
+                    activeAcc.studentName = matchedStudent.name;
+                    activeAcc.identitySource = 'face';
+                    perFaceRef.current[matchedStudent.id] = activeAcc;
+                  } else {
+                    // Already assigned to another face in frame -> keep scanning without creating duplicate
+                    slot.sigs = slot.sigs.slice(-6);
+                  }
+                } else {
+                  slot.creating = true;
+                  const usedNums = new Set(
+                    [...combinedStudents, ...pendingSlotsRef.current.map((p) => p.resolvedStudent).filter(Boolean)]
+                      .map((s) => {
+                        const m = /#(\d+)/.exec((s as StudentProfile).name);
+                        return m ? Number(m[1]) : 0;
+                      })
+                      .filter((n) => n > 0)
+                  );
+                  let nextLabelNum = combinedStudents.length + 1;
+                  while (usedNums.has(nextLabelNum)) nextLabelNum += 1;
+
+                  const suggestedName = tr(lang, `Người mới #${nextLabelNum}`, `New Person #${nextLabelNum}`);
+                  const sigsToSave = slot.sigs.slice(0, 12);
+                  const targetSlot = slot;
+
+                  void onAutoRegisterPerson(suggestedName, sigsToSave)
+                    .then((created) => {
+                      targetSlot.resolvedStudent = created;
+                      targetSlot.acc.key = created.id;
+                      targetSlot.acc.studentId = created.id;
+                      targetSlot.acc.studentName = created.name;
+                      targetSlot.acc.identitySource = 'face';
+                      perFaceRef.current[created.id] = targetSlot.acc;
+                      recentCreatedRef.current.push({
+                        student: created,
+                        sig: centroid,
+                        at: Date.now(),
+                      });
+                      setStatusMsg(
+                        tr(
+                          lang,
+                          `Khóa danh tính 1-1: Đã tạo đúng 1 hồ sơ ${created.name} (đang đo độc lập ${Object.keys(perFaceRef.current).length} người).`,
+                          `1-to-1 Lock: Registered ${created.name} into Storage.`
+                        )
+                      );
+                    })
+                    .catch(() => {
+                      targetSlot.creating = false;
+                      targetSlot.sigs = targetSlot.sigs.slice(-5);
+                    });
+                }
+              }
+            }
+          }
+        }
+
+        // 4. Evaluate Mouth / Yawn 0.6s hold state machine per track
+        const rawMar = computeMar(pts);
+        const yawnEval = evaluateYawnHold({
+          tracker: activeAcc.yawn,
+          mar: rawMar,
+          jawOpenBlendshape: jawOpenScores[idx] ?? null,
+          now,
+        });
+
+        const recordDistractionEpisode = (
+          code: AlertRecord['type'],
+          alertMsgText: string,
+          seiScore: number
+        ) => {
+          activeAcc.lastEpisodeAt = now;
+          activeAcc.sessionDistractions += 1;
+          activeAcc.streak += 1;
+
+          if (activeAcc.streak >= 5) {
+            activeAcc.streak = 0;
+            activeAcc.alertsTriggered += 1;
+
+            if (matchedStudent) {
+              const milestone = (activeAcc.initialAlertCount + activeAcc.alertsTriggered) * 5;
+              const msg = `${matchedStudent.name} vừa đạt mốc ${milestone} lần mất tập trung (${alertMsgText}).`;
+              setDistractionBanner(msg);
+              if (st.settings.soundEnabled) playAlertBeep(3);
+
+              const alertRecord: AlertRecord = {
+                id: `ALT_${Date.now()}_${matchedStudent.id}`.slice(0, 64),
+                studentId: matchedStudent.id,
+                studentName: matchedStudent.name,
+                type: code,
+                level: 3,
+                episodeMilestone: milestone,
+                message: msg.slice(0, 300),
+                sei: seiScore,
+                timestamp: new Date().toISOString(),
+                seen: false,
+              };
+              const delta = Math.max(0, activeAcc.sessionDistractions - activeAcc.committedDistractions);
+              activeAcc.committedDistractions = activeAcc.sessionDistractions;
+              void onTriggerFiveEpisodeAlert(matchedStudent, alertRecord, 0, delta);
+            }
+          } else if (st.settings.soundEnabled && (code === 'DROWSY' || code === 'YAWN')) {
+            playAlertBeep(2);
+          }
+        };
+
+        const sensMult = [1.05, 0.84, 0.68, 0.54][st.settings.camera.sensitivity] ?? 0.84;
+        const headDownThreshold =
+          (matchedStudent?.habitBaseline.thrLookPitch ?? 18) *
+          (st.classContext === 'note_taking' ? 1.25 : 0.72) *
+          sensMult;
+
+        // 5. Biometric preview -> Head-down > 10s timer -> Full SEI scoring
+        const quickPreview = scoreFaceMetrics({
+          faceIndex: idx,
+          trackId,
+          pts,
+          frameW: width,
+          student: matchedStudent,
+          identitySource: idSource,
+          sensitivity: st.settings.camera.sensitivity,
+          context: st.classContext,
+          calibrationFrames: calibrationFramesRef.current,
+          blinkCount: activeAcc.blinkCount,
+          bpm: 16,
+          perclos: 0.08,
+          brightness,
+          sharpness,
+          distractionStreak: activeAcc.streak,
+          sessionDistractions: activeAcc.sessionDistractions,
+          jawOpenScore: yawnEval.jawOpenScore,
+          yawnHoldMs: yawnEval.yawnHoldMs,
+          yawnCount: activeAcc.yawn.yawnCount,
+          yawnActive: yawnEval.isYawningNow,
+        });
+
+        const headDownEval = evaluateHeadDown({
+          tracker: activeAcc.headDown,
+          pitchDeg: quickPreview.pitchDeg,
+          pitchThreshold: headDownThreshold,
+          now,
+        });
+
+        const eyeClosureEval = evaluateEyeClosure({
+          tracker: activeAcc.eyeClosure,
+          ear: quickPreview.earAvg,
+          earThreshold: 0.235,
+          now,
+        });
+
+        activeAcc.totalFrames += 1;
+        const closed = quickPreview.earAvg < 0.235;
+        if (closed) activeAcc.closedFrames += 1;
+        if (closed && !activeAcc.eyeClosedPrev) activeAcc.blinkCount += 1;
+        activeAcc.eyeClosedPrev = closed;
+
+        const perclos = activeAcc.closedFrames / Math.max(1, activeAcc.totalFrames);
+        const bpm = Math.min(45, Math.max(4, Math.round(activeAcc.blinkCount / elapsedMin)));
+
+        const activeStudyObjectsInFrame = detectedObjects
+          .filter((o) => !o.isDistractor && o.category !== 'person')
+          .map((o) => o.labelVi);
+
+        const scored = scoreFaceMetrics({
+          faceIndex: idx,
+          trackId,
+          pts,
+          frameW: width,
+          student: matchedStudent,
+          identitySource: idSource,
+          sensitivity: st.settings.camera.sensitivity,
+          context: st.classContext,
+          calibrationFrames: calibrationFramesRef.current,
+          blinkCount: activeAcc.blinkCount,
+          bpm,
+          perclos,
+          brightness,
+          sharpness,
+          distractionStreak: activeAcc.streak,
+          sessionDistractions: activeAcc.sessionDistractions,
+          jawOpenScore: yawnEval.jawOpenScore,
+          yawnHoldMs: yawnEval.yawnHoldMs,
+          yawnCount: activeAcc.yawn.yawnCount,
+          yawnActive: yawnEval.isYawningNow,
+          headDownHoldMs: headDownEval.headDownHoldMs,
+          headDownActive: headDownEval.headDownTriggered,
+          studyObjectsInFrame: activeStudyObjectsInFrame,
+        });
+
+        // Yawn >= 0.5s fires IMMEDIATELY as 1 episode
+        if (yawnEval.yawnTriggered && scored.calibrated) {
+          recordDistractionEpisode('YAWN', 'Ngáp rộng (>= 0.5s) — 1 lần mất tập trung', scored.sei);
+          activeAcc.distractActive = true;
+        }
+
+        // Head bowed down > 10s fires IMMEDIATELY as 1 episode
+        if (headDownEval.headDownTriggered && scored.calibrated) {
+          recordDistractionEpisode('HEAD_DOWN', 'Cúi đầu quá 10 giây — 1 lần mất tập trung', scored.sei);
+          if (st.settings.soundEnabled) playAlertBeep(2);
+          activeAcc.distractActive = true;
+        }
+
+        // Continuous eye closure >= 2.0s fires IMMEDIATELY
+        if (eyeClosureEval.drowsyTriggered && scored.calibrated) {
+          recordDistractionEpisode('DROWSY', 'Nhắm mắt liên tục >= 2.0 giây — buồn ngủ', scored.sei);
+          activeAcc.distractActive = true;
+        }
+
+        if (shouldSampleThisTick) {
+          activeAcc.samples.push({
+            sei: scored.sei,
+            ear: scored.earAvg,
+            mar: scored.mar,
+            bpm: scored.bpm,
+            perclos: scored.perclos,
+            dist: scored.distanceCm,
+            ts: now,
+          });
+
+          const isAggregateDistracted = Boolean(
+            scored.calibrated && scored.alertCode && AGGREGATE_DISTRACT_CODES.has(scored.alertCode)
+          );
+          if (isAggregateDistracted && !activeAcc.distractActive && now - activeAcc.lastEpisodeAt >= 2500) {
+            recordDistractionEpisode(
+              scored.alertCode || 'LOOK_AWAY',
+              scored.alertMessage || 'Cần nhắc tập trung lại',
+              scored.sei
+            );
+          }
+          activeAcc.distractActive =
+            isAggregateDistracted || yawnEval.isYawningNow || headDownEval.headDownTriggered;
+        }
+
+        activeAccumulators[idx] = activeAcc;
+        return {
+          ...scored,
+          studentName: matchedStudent ? matchedStudent.name : activeAcc.studentName,
+          distractionStreak: activeAcc.streak,
+          sessionDistractions: activeAcc.sessionDistractions,
+          yawnHoldMs: yawnEval.yawnHoldMs,
+          yawnCount: activeAcc.yawn.yawnCount,
+          jawOpenScore: yawnEval.jawOpenScore,
+          headDownHoldMs: headDownEval.headDownHoldMs,
+        };
+      });
+
+      prevTracksRef.current = nextTracks;
+
+      // 6. Evaluate 2-Second Non-Study Distractor Object Rule (phone/toy/beauty/etc.)
+      const primaryIdx = Math.min(activeIdx, Math.max(0, metricsList.length - 1));
+      const primaryAssignedStudent =
+        metricsList[primaryIdx]?.studentId
+          ? combinedStudents.find((s) => s.id === metricsList[primaryIdx]?.studentId) || null
+          : combinedStudents[0] || null;
+      const primaryAcc = activeAccumulators[primaryIdx] || activeAccumulators[0] || null;
+      const primarySei = metricsList[primaryIdx]?.sei ?? 45;
+
+      const holdMap = distractorHoldRef.current;
+      const seenDistractorKeys = new Set<string>();
+      let justTriggeredDistractor = false;
+
+      const enrichedObjects: LiveDetectedObject[] = detectedObjects.map((obj) => {
+        if (!obj.isDistractor) {
+          return {
+            ...obj,
+            holdMs: 0,
+            holdTargetMs: DISTRACTOR_OBJECT_HOLD_TARGET_MS,
+            triggeredDistraction: false,
+            distractorGroupVi: getDistractorGroupVi(obj.category, lang),
+          };
+        }
+
+        seenDistractorKeys.add(obj.key);
+        let entry = holdMap.get(obj.key);
+        if (!entry) {
+          entry = {
+            firstSeenMs: now,
+            lastSeenMs: now,
+            latched: false,
+            cooldownUntilMs: 0,
+            labelVi: obj.labelVi,
+            category: obj.category,
+            maxConf: obj.confidence,
+          };
+          holdMap.set(obj.key, entry);
+        } else {
+          entry.lastSeenMs = now;
+          entry.maxConf = Math.max(entry.maxConf, obj.confidence);
+        }
+
+        // If 10s continuous-hold cooldown elapsed, start a fresh 2s window
+        if (entry.latched && now >= entry.cooldownUntilMs) {
+          entry.latched = false;
+          entry.firstSeenMs = now;
+        }
+
+        const holdMs = entry.latched
+          ? DISTRACTOR_OBJECT_HOLD_TARGET_MS
+          : Math.min(DISTRACTOR_OBJECT_HOLD_TARGET_MS, Math.max(0, Math.round(now - entry.firstSeenMs)));
+
+        if (!entry.latched && holdMs >= DISTRACTOR_OBJECT_HOLD_TARGET_MS) {
+          entry.latched = true;
+          entry.cooldownUntilMs = now + 10_000;
+          justTriggeredDistractor = true;
+
+          if (primaryAcc) {
+            primaryAcc.sessionDistractions += 1;
+            primaryAcc.streak += 1;
+            primaryAcc.distractorCounts[obj.labelVi] = (primaryAcc.distractorCounts[obj.labelVi] || 0) + 1;
+            if (metricsList[primaryIdx]) {
+              metricsList[primaryIdx].sessionDistractions = primaryAcc.sessionDistractions;
+              metricsList[primaryIdx].distractionStreak = primaryAcc.streak;
+            }
+            if (primaryAcc.streak >= 5) {
+              primaryAcc.streak = 0;
+              primaryAcc.alertsTriggered += 1;
+              if (metricsList[primaryIdx]) {
+                metricsList[primaryIdx].distractionStreak = 0;
+              }
+              if (primaryAssignedStudent) {
+                const milestone = (primaryAcc.initialAlertCount + primaryAcc.alertsTriggered) * 5;
+                const msg = `${primaryAssignedStudent.name} vừa đạt mốc ${milestone} lần mất tập trung (Vật gây xao nhãng: ${obj.labelVi} >= 2 giây).`;
+                setDistractionBanner(msg);
+                const milestoneAlert: AlertRecord = {
+                  id: `ALT_${Date.now()}_${primaryAssignedStudent.id}`.slice(0, 64),
+                  studentId: primaryAssignedStudent.id,
+                  studentName: primaryAssignedStudent.name,
+                  type: obj.isPhone ? 'PHONE_DETECTED' : 'OBJECT_DISTRACTION',
+                  level: 3,
+                  episodeMilestone: milestone,
+                  message: msg.slice(0, 300),
+                  sei: primarySei,
+                  timestamp: new Date().toISOString(),
+                  seen: false,
+                };
+                const delta = Math.max(0, primaryAcc.sessionDistractions - primaryAcc.committedDistractions);
+                primaryAcc.committedDistractions = primaryAcc.sessionDistractions;
+                void onTriggerFiveEpisodeAlert(primaryAssignedStudent, milestoneAlert, 0, delta);
+              }
+            }
+          }
+
+          const groupName = getDistractorGroupVi(obj.category, lang);
+          setDistractorObjectBanner(
+            tr(
+              lang,
+              `Mất tập trung (+1): "${obj.labelVi}" [${groupName}] xuất hiện liên tục 2.0 giây!`,
+              `Distraction (+1): "${obj.labelVi}" [${groupName}] appeared continuously for 2.0s!`
+            )
+          );
+          if (st.settings.soundEnabled) playAlertBeep(obj.isPhone ? 3 : 2);
+          if (onTriggerObjectDistractionAlert) {
+            void onTriggerObjectDistractionAlert(
+              primaryAssignedStudent,
+              obj.category,
+              obj.labelVi,
+              entry.maxConf
+            );
+          }
+        }
+
+        return {
+          ...obj,
+          holdMs,
+          holdTargetMs: DISTRACTOR_OBJECT_HOLD_TARGET_MS,
+          triggeredDistraction: entry.latched,
+          distractorGroupVi: getDistractorGroupVi(obj.category, lang),
+        };
+      });
+
+      // Reset hold timers if distractor left frame for >= 1.2s
+      for (const [key, entry] of holdMap.entries()) {
+        if (!seenDistractorKeys.has(key) && now - entry.lastSeenMs >= 1200) {
+          holdMap.delete(key);
+        }
+      }
+
+      // Sync object appearances with Cloud Firestore Storage
+      syncDetectedObjectsState(enrichedObjects, now);
+
+      // Throttle heavy React state re-renders to ~4Hz (250ms), keeping canvas overlay at full 60FPS
+      const faceCountChanged = metricsList.length !== lastFaceCountUiRef.current;
+      if (justTriggeredDistractor || faceCountChanged || now - lastUiSyncRef.current >= 250) {
+        lastUiSyncRef.current = now;
+        lastFaceCountUiRef.current = metricsList.length;
+        setFps(fpsTimestampsRef.current.length);
+        setLiveList(metricsList);
+        setLiveObjects(enrichedObjects);
+
+        const activeProfileCount = Object.values(perFaceRef.current).filter((a) => Boolean(a.studentId)).length;
+        const currentMeasured = Math.max(activeProfileCount, metricsList.length);
+        setMeasuredCount(currentMeasured);
+        if (metricsList.length > 0) {
+          setRollCallExpected((prev) => (metricsList.length > prev ? metricsList.length : prev));
+        }
+      }
+
+      if (shouldSampleThisTick && metricsList.length > 0) {
+        const primary = metricsList[Math.min(activeIdx, metricsList.length - 1)] || metricsList[0];
+        if (primary) {
+          setSeiHistory((prev) => [...prev.slice(-119), primary.sei]);
+        }
+        if (onLiveTimelineSample) {
+          const timeLabel = new Date().toLocaleTimeString('vi-VN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          });
+          const livePoints: LiveTimelineSample[] = metricsList
+            .filter((m) => Boolean(m.studentId))
+            .map((m) => ({
+              label: timeLabel,
+              studentId: m.studentId!,
+              studentName: m.studentName,
+              sei: m.sei,
+            }));
+          if (livePoints.length > 0) onLiveTimelineSample(livePoints);
+        }
+      }
+
+      const cv = canvasRef.current;
+      if (cv) {
+        if (cv.width !== width || cv.height !== height) {
+          cv.width = width;
+          cv.height = height;
+        }
+        const ctx = cv.getContext('2d');
+        if (ctx) {
+          const mirrored = currentMode === 'simulation' || fMode === 'user';
+          drawFaceOverlay(ctx, width, height, faces, metricsList, enrichedObjects, {
+            showBox: boxOn,
+            showPersonBox: personOn,
+            showObjects: objsOn,
+            showNumbersOnFrame: numOn,
+            activeFaceIdx: Math.min(activeIdx, Math.max(0, faces.length - 1)),
+            mirrored,
+          });
+        }
+      }
+    },
+    [
+      lang,
+      onAutoRegisterPerson,
+      onEnrichFaceSignature,
+      onLiveTimelineSample,
+      onSaveFaceSignatures,
+      onTriggerFiveEpisodeAlert,
+      onTriggerObjectDistractionAlert,
+      syncDetectedObjectsState,
+    ]
+  );
+
+  const startWebcam = async (overrideDeviceId?: string, overrideFacing?: 'user' | 'environment') => {
+    await stopAll(false);
+    setLoadingModel(true);
+    setStatusMsg(
+      tr(
+        lang,
+        'Đang mở camera và nạp mô hình đa khuôn mặt + nhận diện vật thể YOLO...',
+        'Opening camera and loading Multi-Face + YOLO Object Detector...'
+      )
+    );
+    try {
+      const resWidth = camCfg.resolution === 'auto' ? 640 : Number(camCfg.resolution) || 640;
+      const deviceId = overrideDeviceId ?? selectedDeviceId;
+      const targetFacing = overrideFacing ?? facingMode;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: deviceId
+          ? { deviceId: { exact: deviceId }, width: { ideal: resWidth }, height: { ideal: Math.round(resWidth * 0.75) } }
+          : { facingMode: targetFacing, width: { ideal: resWidth }, height: { ideal: Math.round(resWidth * 0.75) } },
+        audio: false,
+      });
+      streamRef.current = stream;
+
+      if (navigator.mediaDevices.enumerateDevices) {
+        const list = (await navigator.mediaDevices.enumerateDevices())
+          .filter((d) => d.kind === 'videoinput')
+          .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` }));
+        setDevices(list);
+      }
+
+      const vid = videoRef.current;
+      if (!vid) throw new Error('Video element missing');
+      vid.srcObject = stream;
+      await vid.play();
+
+      const fileset = await FilesetResolver.forVisionTasks('/wasm');
+
+      if (!landmarkerRef.current) {
+        try {
+          landmarkerRef.current = await FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: {
+              modelAssetPath:
+                'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+              delegate: camCfg.delegate,
+            },
+            runningMode: 'VIDEO',
+            numFaces: camCfg.maxFaces,
+            minFaceDetectionConfidence: 0.42,
+            minFacePresenceConfidence: 0.42,
+            minTrackingConfidence: 0.42,
+            outputFaceBlendshapes: true,
+          });
+        } catch {
+          landmarkerRef.current = await FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: {
+              modelAssetPath:
+                'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+              delegate: 'CPU',
+            },
+            runningMode: 'VIDEO',
+            numFaces: camCfg.maxFaces,
+            minFaceDetectionConfidence: 0.42,
+            minFacePresenceConfidence: 0.42,
+            minTrackingConfidence: 0.42,
+            outputFaceBlendshapes: true,
+          });
+        }
+      }
+
+      // Load higher-accuracy COCO ObjectDetector (efficientdet_lite2 -> lite0 fallback) + HandLandmarker + ImageClassifier for reliable pen & study-item recognition
+      if (!objectDetectorRef.current) {
+        const modelUrls = [
+          'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/float16/latest/efficientdet_lite2.tflite',
+          'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite',
+        ];
+        let loaded = false;
+        for (const modelUrl of modelUrls) {
+          if (loaded) break;
+          for (const del of [camCfg.delegate, 'CPU'] as const) {
+            try {
+              objectDetectorRef.current = await ObjectDetector.createFromOptions(fileset, {
+                baseOptions: {
+                  modelAssetPath: modelUrl,
+                  delegate: del,
+                },
+                runningMode: 'VIDEO',
+                scoreThreshold: 0.14,
+                maxResults: 24,
+              });
+              loaded = true;
+              break;
+            } catch {
+              // try next fallback
+            }
+          }
+        }
+        setYoloReady(loaded);
+      } else {
+        setYoloReady(true);
+      }
+
+      if (!handLandmarkerRef.current) {
+        for (const del of [camCfg.delegate, 'CPU'] as const) {
+          try {
+            handLandmarkerRef.current = await HandLandmarker.createFromOptions(fileset, {
+              baseOptions: {
+                modelAssetPath:
+                  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+                delegate: del,
+              },
+              runningMode: 'VIDEO',
+              numHands: 2,
+              minHandDetectionConfidence: 0.35,
+              minHandPresenceConfidence: 0.35,
+              minTrackingConfidence: 0.35,
+            });
+            break;
+          } catch {
+            // optional helper fallback
+          }
+        }
+      }
+
+      if (!imageClassifierRef.current) {
+        const clsUrls = [
+          'https://storage.googleapis.com/mediapipe-models/image_classifier/efficientnet_lite2/float32/1/efficientnet_lite2.tflite',
+          'https://storage.googleapis.com/mediapipe-models/image_classifier/efficientnet_lite0/float32/1/efficientnet_lite0.tflite',
+        ];
+        let clsLoaded = false;
+        for (const clsUrl of clsUrls) {
+          if (clsLoaded) break;
+          for (const del of [camCfg.delegate, 'CPU'] as const) {
+            try {
+              imageClassifierRef.current = await ImageClassifier.createFromOptions(fileset, {
+                baseOptions: {
+                  modelAssetPath: clsUrl,
+                  delegate: del,
+                },
+                runningMode: 'VIDEO',
+                maxResults: 6,
+              });
+              clsLoaded = true;
+              break;
+            } catch {
+              // optional helper fallback
+            }
+          }
+        }
+      }
+
+      startedAtRef.current = new Date().toISOString();
+      calibrationFramesRef.current = 0;
+      lastSampleSecRef.current = 0;
+      lastUiSyncRef.current = 0;
+      lastFaceCountUiRef.current = 0;
+      lastBrightnessProbeRef.current = 0;
+      lastObjectRunRef.current = 0;
+      lastHandStudyRunRef.current = 0;
+      latestHandBoxesRef.current = [];
+      cachedClassifierStudyRef.current = [];
+      distractorHoldRef.current.clear();
+      setSeiHistory([]);
+      setDistractionBanner('');
+      setDistractorObjectBanner('');
+      setMode('webcam');
+      setLoadingModel(false);
+      setStatusMsg(
+        tr(
+          lang,
+          'Đang đo trực tiếp: Đồ dùng học tập (Bút viết, Sách/Vở, Thước, Laptop...) là AN TOÀN & đang tập trung; vật gây xao nhãng xuất hiện 2 giây tính 1 lần mất tập trung.',
+          'Live tracking: Study items (Pen, Book, Ruler, Laptop...) count as SAFE & Focused; distracting objects visible for 2s count as 1 distraction.'
+        )
+      );
+
+      const tick = () => {
+        if (!streamRef.current || !videoRef.current || !landmarkerRef.current) return;
+        const v = videoRef.current;
+        if (v.readyState >= 2 && v.videoWidth > 0) {
+          const now = performance.now();
+          let brightness = lastBrightnessValRef.current;
+          let sharpness = lastSharpnessValRef.current;
+          const probe = probeCanvasRef.current;
+          // Throttle expensive getImageData pixel scan to 2 Hz (every 500ms)
+          if (probe && now - lastBrightnessProbeRef.current >= 500) {
+            lastBrightnessProbeRef.current = now;
+            probe.width = 160;
+            probe.height = 120;
+            const pctx = probe.getContext('2d', { willReadFrequently: true });
+            if (pctx) {
+              pctx.drawImage(v, 0, 0, 160, 120);
+              const data = pctx.getImageData(0, 0, 160, 120).data;
+              let sum = 0;
+              for (let i = 0; i < data.length; i += 16) {
+                sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+              }
+              brightness = sum / (data.length / 16);
+              sharpness = brightness > 35 ? 24 : 10;
+              lastBrightnessValRef.current = brightness;
+              lastSharpnessValRef.current = sharpness;
+            }
+          }
+
+          // Detect hands + ImageNet universal/stationery ROIs + Dual-sided Phone Surface at ~3.5 Hz (every 280ms)
+          if (now - lastHandStudyRunRef.current >= 280) {
+            lastHandStudyRunRef.current = now;
+            if (handLandmarkerRef.current) {
+              try {
+                const handRes = handLandmarkerRef.current.detectForVideo(v, now);
+                latestHandBoxesRef.current = computeHandGripRegions(handRes.landmarks || []);
+              } catch {
+                // Skip hand frame error
+              }
+            }
+
+            const newCachedItems: { item: LiveDetectedObject; expiresAt: number }[] = [];
+            for (const h of latestHandBoxesRef.current) {
+              try {
+                const surface = analyzePhoneSurfaceSignals(v, h.box);
+                let cats: { categoryName?: string; score?: number }[] = [];
+                if (imageClassifierRef.current) {
+                  const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
+                    regionOfInterest: toSafeRoi(h.box, 0.04),
+                  });
+                  cats = clsRes.classifications?.[0]?.categories || [];
+                }
+
+                const studyHit = extractStudyItemFromImageNet(cats, 0.11);
+                const isHardStationery =
+                  studyHit &&
+                  ['pen', 'pencil', 'pencil case', 'pencil sharpener', 'eraser', 'ruler', 'notebook', 'binder', 'book', 'calculator'].includes(
+                    studyHit.category
+                  );
+
+                if (
+                  !isHardStationery &&
+                  ((surface.backScore >= 0.50 && surface.backScore >= surface.frontScore) ||
+                    surface.frontScore >= 0.52)
+                ) {
+                  const side = surface.backScore >= surface.frontScore ? 'back' : 'front';
+                  newCachedItems.push({
+                    item: {
+                      key: toObjectStorageKey('cell phone'),
+                      category: 'cell phone',
+                      labelVi: formatPhoneLabelWithSide(side, lang),
+                      confidence: Number(
+                        Math.min(0.94, 0.58 + Math.max(surface.backScore, surface.frontScore) * 0.34).toFixed(3)
+                      ),
+                      isPhone: true,
+                      surfaceSide: side,
+                      isDistractor: true,
+                      bbox: h.box,
+                    },
+                    expiresAt: now + 1100,
+                  });
+                  continue;
+                }
+
+                const uni = extractUniversalImageNetObject(cats, 0.11, 0.24);
+                if (uni && uni.category !== 'person') {
+                  const isPhoneHit = uni.category === 'cell phone';
+                  const side = isPhoneHit ? surface.surfaceSide : undefined;
+                  newCachedItems.push({
+                    item: {
+                      key: toObjectStorageKey(uni.category),
+                      category: uni.category,
+                      labelVi: isPhoneHit
+                        ? formatPhoneLabelWithSide(side, lang)
+                        : (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
+                      confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
+                      isPhone: isPhoneHit,
+                      surfaceSide: side,
+                      isDistractor: !uni.isStudy,
+                      bbox: h.box,
+                    },
+                    expiresAt: now + 1200,
+                  });
+                }
+              } catch {
+                // Ignore hand classification error
+              }
+            }
+
+            // If no hand item hit yet and no COCO non-person object currently visible, probe central desk area
+            const hasCocoNonPerson = latestObjectsRef.current.some((o) => o.category !== 'person');
+            if (imageClassifierRef.current && newCachedItems.length === 0 && !hasCocoNonPerson) {
+              try {
+                const centerBox = { x: 0.18, y: 0.32, width: 0.64, height: 0.62 };
+                const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
+                  regionOfInterest: toSafeRoi(centerBox, 0),
+                });
+                const cats = clsRes.classifications?.[0]?.categories || [];
+                const surface = analyzePhoneSurfaceSignals(v, centerBox);
+                const uni = extractUniversalImageNetObject(cats, 0.12, 0.25);
+                if (uni && uni.category !== 'person') {
+                  const isPhoneHit = uni.category === 'cell phone';
+                  const side = isPhoneHit ? surface.surfaceSide : undefined;
+                  newCachedItems.push({
+                    item: {
+                      key: toObjectStorageKey(uni.category),
+                      category: uni.category,
+                      labelVi: isPhoneHit
+                        ? formatPhoneLabelWithSide(side, lang)
+                        : (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
+                      confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
+                      isPhone: isPhoneHit,
+                      surfaceSide: side,
+                      isDistractor: !uni.isStudy,
+                      bbox: centerBox,
+                    },
+                    expiresAt: now + 1100,
+                  });
+                }
+              } catch {
+                // Ignore center probe error
+              }
+            }
+
+            if (newCachedItems.length > 0) {
+              const keptOld = cachedClassifierStudyRef.current.filter(
+                (c) => c.expiresAt > now && !newCachedItems.some((n) => n.item.category === c.item.category)
+              );
+              cachedClassifierStudyRef.current = [...newCachedItems, ...keptOld];
+            } else {
+              cachedClassifierStudyRef.current = cachedClassifierStudyRef.current.filter((c) => c.expiresAt > now);
+            }
+          }
+
+          // Run ObjectDetector at ~7 Hz (every 140ms) with hybrid ImageNet ROI + Front/Back Phone Surface verification & spatial NMS
+          if (objectDetectorRef.current && now - lastObjectRunRef.current >= 140) {
+            lastObjectRunRef.current = now;
+            try {
+              const objRes = objectDetectorRef.current.detectForVideo(v, now);
+              const vw = v.videoWidth || 640;
+              const vh = v.videoHeight || 480;
+              let roiChecksUsed = 0;
+
+              const candidates: LiveDetectedObject[] = (objRes.detections || [])
+                .map((det): LiveDetectedObject | null => {
+                  const box = det.boundingBox;
+                  if (!box || !det.categories?.length) return null;
+                  const normBox = {
+                    x: Math.max(0, Math.min(1, box.originX / vw)),
+                    y: Math.max(0, Math.min(1, box.originY / vh)),
+                    width: Math.max(0.02, Math.min(1, box.width / vw)),
+                    height: Math.max(0.02, Math.min(1, box.height / vh)),
+                  };
+
+                  const rawTopCat = normalizeObjectCategory(det.categories[0]?.categoryName || 'object');
+                  const rawTopScore = Number(det.categories[0]?.score || 0);
+                  if (rawTopScore < 0.14) return null;
+
+                  let imageNetCats: { categoryName?: string; score?: number }[] | undefined;
+                  if (
+                    imageClassifierRef.current &&
+                    rawTopCat !== 'person' &&
+                    roiChecksUsed < 3 &&
+                    (PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES.has(rawTopCat) || rawTopScore < 0.48)
+                  ) {
+                    roiChecksUsed += 1;
+                    try {
+                      const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
+                        regionOfInterest: toSafeRoi(normBox),
+                      });
+                      imageNetCats = clsRes.classifications?.[0]?.categories;
+                    } catch {
+                      // Fallback cleanly to COCO + surface + hand grip
+                    }
+                  }
+
+                  const phoneSurface =
+                    rawTopCat !== 'person' ? analyzePhoneSurfaceSignals(v, normBox) : undefined;
+
+                  const resolved = resolveHybridObjectCategory({
+                    cocoCategories: det.categories,
+                    normBox,
+                    imageNetCategories: imageNetCats,
+                    nearHandPinch: isBoxNearHandGrip(normBox, latestHandBoxesRef.current),
+                    phoneSurface,
+                  });
+                  if (!resolved) return null;
+
+                  const cat = normalizeObjectCategory(resolved.category);
+                  const isStudy = isStudyAllowedObject(cat);
+                  const isPhone = isPhoneObject(cat);
+                  if (isPhone && resolved.score < 0.22) return null;
+                  if (!isStudy && !isPhone && resolved.score < 0.26) return null;
+                  if (isStudy && resolved.score < 0.16) return null;
+
+                  const labelVi =
+                    isPhone && resolved.surfaceSide
+                      ? formatPhoneLabelWithSide(resolved.surfaceSide, lang)
+                      : resolved.labelViOverride || translateObjectLabelVi(cat);
+
+                  const conf = Number(resolved.score.toFixed(3));
+                  return {
+                    key: toObjectStorageKey(cat),
+                    category: cat,
+                    labelVi: labelVi.slice(0, 64),
+                    confidence: conf,
+                    isPhone,
+                    surfaceSide: resolved.surfaceSide,
+                    isDistractor: isDistractorObject(cat),
+                    bbox: normBox,
+                  } satisfies LiveDetectedObject;
+                })
+                .filter((x): x is LiveDetectedObject => x !== null)
+                .sort((a, b) => b.confidence - a.confidence);
+
+              // Merge live ImageNet / hand / front-back phone detections if not already covered by COCO
+              const activeCached = cachedClassifierStudyRef.current
+                .filter((c) => c.expiresAt > now)
+                .map((c) => c.item);
+              for (const cachedItem of activeCached) {
+                const alreadyIn = candidates.some((c) => c.category === cachedItem.category);
+                if (!alreadyIn) {
+                  candidates.push(cachedItem);
+                }
+              }
+
+              // Spatial NMS so overlapping boxes on the same physical item don't duplicate
+              const deduped: LiveDetectedObject[] = [];
+              for (const item of candidates) {
+                const overlaps = deduped.some((kept) => {
+                  const x1 = Math.max(kept.bbox.x, item.bbox.x);
+                  const y1 = Math.max(kept.bbox.y, item.bbox.y);
+                  const x2 = Math.min(kept.bbox.x + kept.bbox.width, item.bbox.x + item.bbox.width);
+                  const y2 = Math.min(kept.bbox.y + kept.bbox.height, item.bbox.y + item.bbox.height);
+                  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+                  if (inter <= 0) return false;
+                  const iou = inter / Math.max(1e-5, kept.bbox.width * kept.bbox.height + item.bbox.width * item.bbox.height - inter);
+                  return iou >= 0.56 || (kept.category === item.category && iou >= 0.34);
+                });
+                if (!overlaps) deduped.push(item);
+              }
+              latestObjectsRef.current = deduped.slice(0, 12);
+            } catch {
+              // Skip object frame error
+            }
+          }
+
+          try {
+            const res = landmarkerRef.current.detectForVideo(v, now);
+            const faces = (res.faceLandmarks || []) as LandmarkPoint[][];
+            const jawOpenScores = faces.map((_, i) => {
+              const cats = res.faceBlendshapes?.[i]?.categories;
+              const jaw = cats?.find((c) => c.categoryName === 'jawOpen');
+              return jaw ? jaw.score : null;
+            });
+            processFrameLandmarks(
+              faces,
+              jawOpenScores,
+              latestObjectsRef.current,
+              v.videoWidth,
+              v.videoHeight,
+              brightness,
+              sharpness,
+              now
+            );
+          } catch {
+            // Skip failed frame
+          }
+        }
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    } catch (err) {
+      setLoadingModel(false);
+      const msg = err instanceof Error ? err.message : 'Camera error';
+      setStatusMsg(
+        tr(
+          lang,
+          `Không mở được camera (${msg}). Bạn có thể dùng "Mô phỏng nhiều người" để kiểm thử ngay.`,
+          `Cannot open camera (${msg}). Use Multi-Person Simulation to test immediately.`
+        )
+      );
+    }
+  };
+
+  const startSimulation = async () => {
+    await stopAll(false);
+    startedAtRef.current = new Date().toISOString();
+    calibrationFramesRef.current = 0;
+    lastSampleSecRef.current = 0;
+    lastUiSyncRef.current = 0;
+    lastFaceCountUiRef.current = 0;
+    lastObjectRunRef.current = 0;
+    distractorHoldRef.current.clear();
+    setYoloReady(true);
+    setSeiHistory([]);
+    setDistractionBanner('');
+    setDistractorObjectBanner('');
+    setMode('simulation');
+    setStatusMsg(
+      tr(
+        lang,
+        'Đang chạy chế độ Mô phỏng — đồ dùng học tập (Bút viết, Sách/Vở, Laptop) là AN TOÀN & đang tập trung; vật gây xao nhãng xuất hiện 2 giây tính 1 lần mất tập trung.',
+        'Running Multi-Person Simulation — study items (Pen, Book, Laptop) count as SAFE & Focused; distracting objects trigger +1 distraction at 2s.'
+      )
+    );
+
+    const tick = () => {
+      const now = performance.now();
+      const tSec = now / 1000;
+      const count = propsRef.current.simFaceCount;
+      const faces: LandmarkPoint[][] = [];
+      for (let i = 0; i < count; i++) {
+        const st =
+          i === 0
+            ? propsRef.current.storage.students.find((s) => s.id === propsRef.current.selectedStudentId) || null
+            : propsRef.current.storage.students[i] || null;
+        faces.push(generateSimulatedFace(tSec, i, st, propsRef.current.simProps.headDown));
+      }
+
+      if (now - lastObjectRunRef.current >= 220) {
+        lastObjectRunRef.current = now;
+        const simFlags = propsRef.current.simProps;
+        const simObjs: LiveDetectedObject[] = [];
+        if (simFlags.pen) {
+          simObjs.push({
+            key: toObjectStorageKey('pen'),
+            category: 'pen',
+            labelVi: translateObjectLabelVi('pen'),
+            confidence: 0.93,
+            isPhone: false,
+            isDistractor: false,
+            bbox: { x: 0.28, y: 0.69, width: 0.12, height: 0.14 },
+          });
+        }
+        if (simFlags.book) {
+          simObjs.push({
+            key: toObjectStorageKey('book'),
+            category: 'book',
+            labelVi: translateObjectLabelVi('book'),
+            confidence: 0.91,
+            isPhone: false,
+            isDistractor: false,
+            bbox: { x: 0.08, y: 0.64, width: 0.18, height: 0.2 },
+          });
+        }
+        if (simFlags.laptop) {
+          simObjs.push({
+            key: toObjectStorageKey('laptop'),
+            category: 'laptop',
+            labelVi: translateObjectLabelVi('laptop'),
+            confidence: 0.94,
+            isPhone: false,
+            isDistractor: false,
+            bbox: { x: 0.72, y: 0.63, width: 0.22, height: 0.24 },
+          });
+        }
+        if (simFlags.phone || simFlags.phoneBack) {
+          const simSide = simFlags.phoneBack ? 'back' : 'front';
+          simObjs.push({
+            key: toObjectStorageKey('cell phone'),
+            category: 'cell phone',
+            labelVi: formatPhoneLabelWithSide(simSide, lang),
+            confidence: simSide === 'back' ? 0.91 : 0.96,
+            isPhone: true,
+            surfaceSide: simSide,
+            isDistractor: true,
+            bbox: { x: 0.42, y: 0.68, width: 0.12, height: 0.21 },
+          });
+        }
+        if (simFlags.toy) {
+          simObjs.push({
+            key: toObjectStorageKey('teddy bear'),
+            category: 'teddy bear',
+            labelVi: translateObjectLabelVi('teddy bear'),
+            confidence: 0.89,
+            isPhone: false,
+            isDistractor: true,
+            bbox: { x: 0.28, y: 0.64, width: 0.15, height: 0.22 },
+          });
+        }
+        if (simFlags.beauty) {
+          simObjs.push({
+            key: toObjectStorageKey('hair drier'),
+            category: 'hair drier',
+            labelVi: translateObjectLabelVi('hair drier'),
+            confidence: 0.87,
+            isPhone: false,
+            isDistractor: true,
+            bbox: { x: 0.56, y: 0.66, width: 0.14, height: 0.2 },
+          });
+        }
+        latestObjectsRef.current = simObjs;
+      }
+
+      processFrameLandmarks(
+        faces,
+        faces.map(() => null),
+        latestObjectsRef.current,
+        640,
+        480,
+        142,
+        30,
+        now
+      );
+      rafRef.current = requestAnimationFrame(tick);
+    };
+    rafRef.current = requestAnimationFrame(tick);
+  };
+
+  // Keyboard shortcuts F, Y, O, G, H, N, V
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.target && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test((ev.target as HTMLElement).tagName)) return;
+      const k = ev.key.toLowerCase();
+      if (k === 'f') setShowBox((v) => !v);
+      else if (k === 'y') setShowPersonBox((v) => !v);
+      else if (k === 'v') setShowObjects((v) => !v);
+      else if (k === 'o') setShowNumbersOnFrame((v) => !v);
+      else if (k === 'g') setEnhanceLight((v) => !v);
+      else if (k === 'h') setHideColumn((v) => !v);
+      else if (k === 'n') setActiveFaceIdx((v) => (liveList.length ? (v + 1) % liveList.length : 0));
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [liveList.length]);
+
+  const startFaceLearning = () => {
+    if (mode === 'idle') {
+      setStatusMsg(tr(lang, 'Hãy mở Camera hoặc Mô phỏng trước khi học mặt.', 'Start Camera or Simulation before learning face.'));
+      return;
+    }
+    if (!selectedStudentId && storage.students.length === 0) {
+      setShowAddModal(true);
+      return;
+    }
+    learningSamplesRef.current = [];
+    learningEndRef.current = performance.now() + 4000;
+    setLearningState({ active: true, got: 0, target: 14 });
+    setStatusMsg(tr(lang, 'Đang học khuôn mặt trong 4 giây — nhìn thẳng vào camera...', 'Learning face for 4 seconds — look straight ahead...'));
+  };
+
+  const toggleVoiceListener = () => {
+    if (listeningVoice) {
+      recognitionRef.current?.stop();
+      setListeningVoice(false);
+      return;
+    }
+    const SR =
+      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    if (!SR) {
+      setLastHeardVoice(
+        tr(lang, 'Trình duyệt không hỗ trợ micro Web Speech — hãy chọn ngữ cảnh thủ công bên dưới.', 'Browser does not support Web Speech — choose context manually below.')
+      );
+      return;
+    }
+    const rec = new SR() as {
+      lang: string;
+      continuous: boolean;
+      interimResults: boolean;
+      onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+      onerror: () => void;
+      onend: () => void;
+      start: () => void;
+      stop: () => void;
+    };
+    rec.lang = lang === 'en' ? 'en-US' : 'vi-VN';
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.onresult = (event) => {
+      const last = event.results[event.results.length - 1];
+      const text = (last?.[0]?.transcript || '').toLowerCase();
+      setLastHeardVoice(text);
+      if (text.includes('nhóm') || text.includes('group')) onChangeContext('group_work');
+      else if (text.includes('ghi') || text.includes('vở') || text.includes('note')) onChangeContext('note_taking');
+      else if (text.includes('bài tập') || text.includes('tự làm') || text.includes('exercise')) onChangeContext('exercise');
+      else if (text.includes('hỏi') || text.includes('trả lời') || text.includes('question')) onChangeContext('qa');
+      else if (text.includes('bảng') || text.includes('giảng') || text.includes('lecture')) onChangeContext('lecture');
+    };
+    rec.onerror = () => setListeningVoice(false);
+    rec.onend = () => setListeningVoice(false);
+    rec.start();
+    recognitionRef.current = rec;
+    setListeningVoice(true);
+  };
+
+  const handleSubmitNewPerson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPersonName.trim() || addingPerson) return;
+    setAddingPerson(true);
+    try {
+      const created = await onAddStudent(newPersonName.trim());
+      onSelectStudent(created.id);
+      setNewPersonName('');
+      setShowAddModal(false);
+    } finally {
+      setAddingPerson(false);
+    }
+  };
+
+  const rollCallOk = liveList.length >= rollCallExpected;
+  const mirroredCanvas = mode === 'simulation' || facingMode === 'user';
+
+  return (
+    <div className="space-y-5">
+      <canvas ref={probeCanvasRef} className="hidden" />
+
+      {/* Top Session & Identity Control Console */}
+      <GlassCard interactive={false} className="rounded-3xl p-4 sm:p-5">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {storage.students.length > 0 ? (
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-2">
+                <span className="hidden sm:inline">{tr(lang, 'Theo dõi:', 'Target:')}</span>
+                <select
+                  value={selectedStudentId}
+                  onChange={(e) => {
+                    onSelectStudent(e.target.value);
+                  }}
+                  className="glass-input rounded-xl px-3 py-2 text-xs sm:text-sm font-semibold min-h-[42px]"
+                >
+                  {storage.students.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.stats.distractionStreak}/5)
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <span className="text-xs font-medium text-blue-600 dark:text-cyan-400 px-2">
+                {tr(
+                  lang,
+                  'Chế độ 1-1 tự động (0 hồ sơ) — mỗi khuôn mặt mới tạo 1 tên duy nhất.',
+                  'Auto 1-to-1 mode (0 profiles) — each unique face creates 1 profile.'
+                )}
+              </span>
+            )}
+
+            <GlassButton
+              variant={autoEnrollNew ? 'cyan' : 'subtle'}
+              onClick={() => onUpdateCameraSettings({ autoEnrollNew: !autoEnrollNew })}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-semibold"
+            >
+              <ScanFace className="w-4 h-4" />
+              <span>
+                {autoEnrollNew
+                  ? tr(lang, 'Khóa 1 mặt = 1 tên: BẬT', '1-Face-1-Name Auto: ON')
+                  : tr(lang, 'Khóa 1 mặt = 1 tên: TẮT', '1-Face-1-Name Auto: OFF')}
+              </span>
+            </GlassButton>
+
+            <GlassButton
+              onClick={() => setShowAddModal(true)}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium"
+            >
+              <UserPlus className="w-4 h-4 text-blue-600 dark:text-cyan-400" />
+              <span>{tr(lang, 'Thêm thủ công', 'Manual Add')}</span>
+            </GlassButton>
+
+            <GlassButton
+              onClick={startFaceLearning}
+              disabled={learningState.active || storage.students.length === 0}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium disabled:opacity-50"
+            >
+              <ScanFace className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+              <span>
+                {learningState.active
+                  ? `${tr(lang, 'Đang học...', 'Learning...')} ${learningState.got}/${learningState.target}`
+                  : tr(lang, 'Học lại mặt (4s)', 'Re-learn (4s)')}
+              </span>
+            </GlassButton>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {mode === 'idle' ? (
+              <>
+                <GlassButton
+                  variant="primary"
+                  onClick={() => startWebcam()}
+                  disabled={loadingModel}
+                  className="min-h-[42px] px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold"
+                >
+                  <Play className="w-4 h-4" />
+                  <span>{loadingModel ? tr(lang, 'Đang mở...', 'Starting...') : tr(lang, 'Mở Camera AI', 'Start Camera')}</span>
+                </GlassButton>
+                <GlassButton
+                  variant="indigo"
+                  onClick={startSimulation}
+                  className="min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>{tr(lang, 'Mô phỏng nhiều người', 'Simulate Multi-Person')}</span>
+                </GlassButton>
+              </>
+            ) : (
+              <>
+                {mode === 'webcam' && (
+                  <GlassButton
+                    onClick={() => {
+                      const nextFacing = facingMode === 'user' ? 'environment' : 'user';
+                      setFacingMode(nextFacing);
+                      void startWebcam('', nextFacing);
+                    }}
+                    className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-semibold"
+                  >
+                    <FlipHorizontal className="w-4 h-4" />
+                    <span>{tr(lang, 'Đổi cam', 'Flip')}</span>
+                  </GlassButton>
+                )}
+                <GlassButton
+                  variant="emerald"
+                  disabled={savingSnapshot}
+                  onClick={() => void saveSnapshotNow()}
+                  className="min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>{savingSnapshot ? tr(lang, 'Đang lưu...', 'Saving...') : tr(lang, 'Lưu mốc ngay', 'Save Snapshot')}</span>
+                </GlassButton>
+                <GlassButton
+                  variant="danger"
+                  onClick={() => void stopAll(true)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold"
+                >
+                  <Square className="w-4 h-4" />
+                  <span>{tr(lang, 'Dừng & Lưu Storage', 'Stop & Save')}</span>
+                </GlassButton>
+              </>
+            )}
+
+            <GlassButton
+              onClick={onToggleSound}
+              aria-label="Toggle Alert Sound"
+              className="min-h-[42px] min-w-[42px] px-3 py-2 rounded-xl text-xs font-semibold"
+            >
+              {storage.settings.soundEnabled ? (
+                <Volume2 className="w-4 h-4 text-emerald-500" />
+              ) : (
+                <VolumeX className="w-4 h-4 text-slate-400" />
+              )}
+              <span className="hidden sm:inline">
+                {storage.settings.soundEnabled ? tr(lang, 'Âm: BẬT', 'Sound: ON') : tr(lang, 'Âm: TẮT', 'Sound: OFF')}
+              </span>
+            </GlassButton>
+          </div>
+        </div>
+      </GlassCard>
+
+      {/* Inline Add Person Modal */}
+      {showAddModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm"
+          onClick={() => setShowAddModal(false)}
+        >
+          <div
+            className="glass-panel w-full max-w-md rounded-3xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold">{tr(lang, 'Thêm người mới vào Storage', 'Add New Person to Storage')}</h2>
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                className="min-h-[36px] min-w-[36px] rounded-xl glass-subtle flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitNewPerson} className="space-y-4">
+              <input
+                type="text"
+                autoFocus
+                value={newPersonName}
+                onChange={(e) => setNewPersonName(e.target.value)}
+                placeholder={tr(lang, 'Nhập họ và tên...', 'Enter full name...')}
+                maxLength={64}
+                className="glass-input w-full rounded-2xl px-4 py-3 text-sm min-h-[46px]"
+              />
+              <div className="flex justify-end gap-2">
+                <GlassButton
+                  onClick={() => setShowAddModal(false)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl text-sm"
+                >
+                  {tr(lang, 'Hủy', 'Cancel')}
+                </GlassButton>
+                <GlassButton
+                  type="submit"
+                  variant="primary"
+                  disabled={addingPerson || !newPersonName.trim()}
+                  className="min-h-[42px] px-5 py-2 rounded-xl text-sm font-semibold"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{addingPerson ? tr(lang, 'Đang lưu...', 'Saving...') : tr(lang, 'Thêm ngay', 'Add Now')}</span>
+                </GlassButton>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Non-Study Distractor Object Warning Banner (2s rule) */}
+      {distractorObjectBanner && (
+        <div className="glass-panel rounded-2xl px-4 py-3 border-rose-500/60 bg-rose-500/12 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-rose-700 dark:text-rose-200">
+            <Smartphone className="w-4 h-4 shrink-0 text-rose-500" />
+            <span>{distractorObjectBanner}</span>
+          </div>
+          <GlassButton
+            onClick={() => setDistractorObjectBanner('')}
+            className="text-xs font-semibold px-3 py-1.5 rounded-xl shrink-0"
+          >
+            {tr(lang, 'Đã hiểu', 'Dismiss')}
+          </GlassButton>
+        </div>
+      )}
+
+      {/* 5-Episode Alert Banner */}
+      {distractionBanner && (
+        <div className="glass-panel rounded-2xl px-4 py-3 border-amber-400/60 bg-amber-500/12 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-amber-800 dark:text-amber-200">
+            <Bell className="w-4 h-4 shrink-0 text-amber-500" />
+            <span>{distractionBanner}</span>
+          </div>
+          <GlassButton
+            onClick={() => setDistractionBanner('')}
+            className="text-xs font-semibold px-3 py-1.5 rounded-xl shrink-0"
+          >
+            {tr(lang, 'Đã ghi nhận', 'Dismiss')}
+          </GlassButton>
+        </div>
+      )}
+
+      {/* Main Computer Vision Split Console */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left: Futuristic Camera Stage & Controls */}
+        <div className={`${hideColumn ? 'lg:col-span-12' : 'lg:col-span-7'} space-y-4`}>
+          {/* Overlay Shortcuts Bar (F, Y, V, O, G, H, N) */}
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { key: 'F', label: tr(lang, 'Hộp mặt', 'Face box'), active: showBox, onClick: () => setShowBox((v) => !v) },
+              { key: 'Y', label: tr(lang, 'Hộp người', 'Person box'), active: showPersonBox, onClick: () => setShowPersonBox((v) => !v) },
+              { key: 'V', label: tr(lang, 'Vật thể YOLO', 'YOLO Objects'), active: showObjects, onClick: () => setShowObjects((v) => !v) },
+              { key: 'O', label: tr(lang, 'Số đè khung', 'On-frame HUD'), active: showNumbersOnFrame, onClick: () => setShowNumbersOnFrame((v) => !v) },
+              { key: 'G', label: tr(lang, 'Tăng sáng', 'Brighten'), active: enhanceLight, onClick: () => setEnhanceLight((v) => !v) },
+              { key: 'H', label: hideColumn ? tr(lang, 'Hiện HUD', 'Show HUD') : tr(lang, 'Ẩn HUD', 'Hide HUD'), active: hideColumn, onClick: () => setHideColumn((v) => !v) },
+              { key: 'N', label: tr(lang, 'Đổi người', 'Next face'), active: false, onClick: () => setActiveFaceIdx((v) => (liveList.length ? (v + 1) % liveList.length : 0)) },
+            ].map((btn) => (
+              <GlassButton
+                key={btn.key}
+                variant={btn.active ? 'cyan' : 'subtle'}
+                onClick={btn.onClick}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap"
+              >
+                <span>{btn.label}</span>
+                <span className="font-mono text-[10px] opacity-75">[{btn.key}]</span>
+              </GlassButton>
+            ))}
+          </div>
+
+          {/* Video + Canvas Viewport */}
+          <GlassCard interactive={false} className="rounded-3xl p-2.5 sm:p-3">
+            <div className="relative w-full aspect-[4/3] rounded-2xl overflow-hidden bg-[#060B16] border border-cyan-500/20">
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                className={`absolute inset-0 w-full h-full object-cover ${
+                  facingMode === 'user' ? '-scale-x-100' : ''
+                } ${mode === 'webcam' ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+                style={{
+                  filter: enhanceLight && primaryMetric && primaryMetric.brightness < 85 ? 'brightness(1.32) contrast(1.14)' : undefined,
+                }}
+              />
+              {mode === 'simulation' && (
+                <div className="absolute inset-0 bg-gradient-to-br from-[#0B1220] via-[#111C30] to-[#0B1220]" />
+              )}
+              <canvas
+                ref={canvasRef}
+                className={`absolute inset-0 w-full h-full object-cover pointer-events-none ${
+                  mirroredCanvas ? '-scale-x-100' : ''
+                }`}
+              />
+
+              {/* Subtle HUD Corner Brackets */}
+              <div aria-hidden="true" className="pointer-events-none absolute inset-3">
+                <span className="absolute top-0 left-0 w-5 h-5 border-t-2 border-l-2 border-cyan-400/50 rounded-tl-md" />
+                <span className="absolute top-0 right-0 w-5 h-5 border-t-2 border-r-2 border-cyan-400/50 rounded-tr-md" />
+                <span className="absolute bottom-11 left-0 w-5 h-5 border-b-2 border-l-2 border-cyan-400/50 rounded-bl-md" />
+                <span className="absolute bottom-11 right-0 w-5 h-5 border-b-2 border-r-2 border-cyan-400/50 rounded-br-md" />
+              </div>
+
+              {/* Top-left Live Mode Status Tag */}
+              <div className="pointer-events-none absolute top-3.5 left-4 flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/70 backdrop-blur-md border border-white/10 text-[11px] font-mono text-slate-200">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    mode === 'idle' ? 'bg-slate-400' : 'bg-emerald-400 animate-pulse'
+                  }`}
+                />
+                <span>
+                  {mode === 'webcam'
+                    ? 'CAM · MEDIAPIPE 478'
+                    : mode === 'simulation'
+                      ? 'SIM · MULTI-FACE'
+                      : 'STANDBY'}
+                </span>
+              </div>
+
+              {mode === 'idle' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center text-white/85 space-y-3">
+                  <div className="w-14 h-14 rounded-2xl bg-blue-500/15 border border-cyan-400/30 flex items-center justify-center">
+                    <Camera className="w-7 h-7 text-cyan-400" />
+                  </div>
+                  <p className="text-xs sm:text-sm max-w-md text-slate-300">{statusMsg}</p>
+                </div>
+              )}
+
+              {/* Bottom Telemetry Scrim */}
+              <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-slate-950/80 backdrop-blur-md border border-white/10 text-white text-xs">
+                <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+                  {mode !== 'idle' && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />}
+                  <span className="text-cyan-300">{mode === 'idle' ? '-- FPS' : `${fps} FPS`}</span>
+                  <span aria-hidden="true" className="opacity-40">·</span>
+                  <span>
+                    {liveList.length} {tr(lang, 'mặt', 'faces')}
+                    {measuredCount > 0 ? ` (${tr(lang, 'hồ sơ', 'profiles')}: ${measuredCount})` : ''}
+                  </span>
+                  <span aria-hidden="true" className="opacity-40">·</span>
+                  <span>
+                    {tr(lang, 'Vật thể', 'Objects')}: {liveObjects.length}
+                  </span>
+                  {primaryMetric && (
+                    <>
+                      <span aria-hidden="true" className="opacity-40">·</span>
+                      <span className="text-slate-300">{primaryMetric.qualityNote}</span>
+                    </>
+                  )}
+                </div>
+                {mode === 'simulation' && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <label className="flex items-center gap-1">
+                      <span>{tr(lang, 'Người:', 'Faces:')}</span>
+                      <select
+                        value={simFaceCount}
+                        onChange={(e) => setSimFaceCount(Number(e.target.value))}
+                        className="bg-slate-800 text-white rounded px-1.5 py-0.5 text-xs"
+                      >
+                        <option value={1}>1</option>
+                        <option value={2}>2</option>
+                        <option value={3}>3</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, phone: !p.phone, phoneBack: false }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.phone ? 'bg-rose-600 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.phone ? tr(lang, 'ĐT Mặt trước: CÓ', 'Front Phone: ON') : tr(lang, '+ ĐT Mặt trước', '+ Front Phone')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, phoneBack: !p.phoneBack, phone: false }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.phoneBack ? 'bg-rose-600 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.phoneBack ? tr(lang, 'ĐT Mặt sau: CÓ', 'Back Phone: ON') : tr(lang, '+ ĐT Mặt sau (Ốp)', '+ Back Phone')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, toy: !p.toy }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.toy ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.toy ? tr(lang, 'Gấu bông: CÓ', 'Toy: ON') : tr(lang, '+ Gấu bông', '+ Toy')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, beauty: !p.beauty }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.beauty ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.beauty ? tr(lang, 'Máy sấy: CÓ', 'Beauty: ON') : tr(lang, '+ Máy sấy tóc', '+ Beauty')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, headDown: !p.headDown }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.headDown ? 'bg-rose-600 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.headDown ? tr(lang, 'Cúi đầu: CÓ', 'Head Down: ON') : tr(lang, '+ Cúi đầu (>10s)', '+ Head Down (>10s)')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, pen: !p.pen }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.pen ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.pen ? tr(lang, 'Bút viết: AN TOÀN', 'Pen: SAFE') : tr(lang, '+ Bút viết', '+ Pen')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, book: !p.book }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.book ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.book ? tr(lang, 'Sách: AN TOÀN', 'Book: SAFE') : tr(lang, '+ Sách/Vở', '+ Book')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-2 pt-2.5 pb-1 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <span>{statusMsg}</span>
+              {mode !== 'idle' && (
+                <span className="font-mono text-[11px] text-cyan-600 dark:text-cyan-400">
+                  {yoloReady ? 'YOLO ObjectDetector: ON · FaceLandmarker: ON' : 'FaceLandmarker: ON'}
+                </span>
+              )}
+            </div>
+          </GlassCard>
+
+          {/* Roll Call + Sensitivity + Voice Context + Camera Parameters */}
+          <GlassCard interactive={false} className="rounded-3xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <GlassButton
+                  variant={rollCallOn ? 'primary' : 'subtle'}
+                  onClick={() => setRollCallOn((v) => !v)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl text-xs font-semibold"
+                >
+                  <UserCheck className="w-4 h-4" />
+                  <span>{rollCallOn ? tr(lang, 'Điểm danh: BẬT', 'Roll Call: ON') : tr(lang, 'Điểm danh: TẮT', 'Roll Call: OFF')}</span>
+                </GlassButton>
+                <label className="text-xs flex items-center gap-1.5">
+                  <span>{tr(lang, 'Số người cần:', 'Target:')}</span>
+                  <select
+                    value={rollCallExpected}
+                    onChange={(e) => setRollCallExpected(Number(e.target.value))}
+                    className="glass-input rounded-lg px-2 py-1.5 text-xs min-h-[38px]"
+                  >
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                      <option key={n} value={n}>
+                        {n}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {rollCallOn && (
+                  <span
+                    className={`text-xs font-bold font-mono tabular-nums ${
+                      rollCallOk ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {rollCallOk ? tr(lang, 'Đủ', 'Present') : tr(lang, 'Thiếu', 'Missing')} ({liveList.length}/{rollCallExpected})
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <GlassButton
+                  onClick={() =>
+                    onUpdateCameraSettings({
+                      sensitivity: ((camCfg.sensitivity + 1) % 4) as 0 | 1 | 2 | 3,
+                    })
+                  }
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-semibold"
+                >
+                  {tr(lang, 'Độ nhạy:', 'Sensitivity:')} {SENSITIVITY_NAMES[lang][camCfg.sensitivity]}
+                </GlassButton>
+                <GlassButton
+                  onClick={() => {
+                    calibrationFramesRef.current = 0;
+                    setSeiHistory([]);
+                    setStatusMsg(tr(lang, 'Đang hiệu chuẩn lại mốc 30 khung...', 'Recalibrating 30-frame baseline...'));
+                  }}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-semibold"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{tr(lang, 'Hiệu chuẩn', 'Recalibrate')}</span>
+                </GlassButton>
+                <GlassButton
+                  variant={showSettingsPanel ? 'cyan' : 'subtle'}
+                  onClick={() => setShowSettingsPanel((v) => !v)}
+                  aria-label="Camera parameters"
+                  className="min-h-[42px] min-w-[42px] px-3 py-2 rounded-xl"
+                >
+                  <Sliders className="w-4 h-4" />
+                </GlassButton>
+              </div>
+            </div>
+
+            {/* Classroom Context & Voice Commands */}
+            <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  {tr(lang, 'Khẩu lệnh giáo viên & Ngữ cảnh lớp học', 'Teacher Voice Commands & Class Context')}
+                </span>
+                <GlassButton
+                  variant={listeningVoice ? 'danger' : 'subtle'}
+                  onClick={toggleVoiceListener}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold"
+                >
+                  {listeningVoice ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                  <span>{listeningVoice ? tr(lang, 'Tắt nghe micro', 'Stop mic') : tr(lang, 'Nghe khẩu lệnh', 'Listen mic')}</span>
+                </GlassButton>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {(Object.keys(CONTEXT_LABELS) as ClassContextId[]).map((ctxId) => {
+                  const active = storage.classContext === ctxId;
+                  return (
+                    <GlassButton
+                      key={ctxId}
+                      variant={active ? 'primary' : 'subtle'}
+                      onClick={() => onChangeContext(ctxId)}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold"
+                    >
+                      {CONTEXT_LABELS[ctxId][lang]}
+                    </GlassButton>
+                  );
+                })}
+              </div>
+              {lastHeardVoice && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {tr(lang, 'Nghe được:', 'Heard:')} “{lastHeardVoice}”
+                </p>
+              )}
+            </div>
+
+            {showSettingsPanel && (
+              <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                <label className="space-y-1">
+                  <span className="text-slate-500 dark:text-slate-400">{tr(lang, 'Bộ xử lý', 'Processor')}</span>
+                  <select
+                    value={camCfg.delegate}
+                    onChange={(e) => onUpdateCameraSettings({ delegate: e.target.value as 'GPU' | 'CPU' })}
+                    className="glass-input w-full rounded-xl px-2.5 py-2"
+                  >
+                    <option value="GPU">GPU (WebGL)</option>
+                    <option value="CPU">CPU</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-500 dark:text-slate-400">{tr(lang, 'Độ phân giải', 'Resolution')}</span>
+                  <select
+                    value={camCfg.resolution}
+                    onChange={(e) =>
+                      onUpdateCameraSettings({
+                        resolution: e.target.value as StorageSnapshot['settings']['camera']['resolution'],
+                      })
+                    }
+                    className="glass-input w-full rounded-xl px-2.5 py-2"
+                  >
+                    <option value="auto">{tr(lang, 'Tự động (640px)', 'Auto (640px)')}</option>
+                    <option value="1280">1280x960 (HD)</option>
+                    <option value="960">960x720</option>
+                    <option value="640">640x480</option>
+                    <option value="480">480x360</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-500 dark:text-slate-400">{tr(lang, 'Số mặt đo cùng lúc', 'Max concurrent faces')}</span>
+                  <select
+                    value={camCfg.maxFaces}
+                    onChange={(e) => onUpdateCameraSettings({ maxFaces: Number(e.target.value) })}
+                    className="glass-input w-full rounded-xl px-2.5 py-2"
+                  >
+                    {[1, 2, 3, 4, 5, 6, 8, 10].map((n) => (
+                      <option key={n} value={n}>
+                        {n}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {devices.length > 0 && (
+                  <label className="space-y-1 sm:col-span-2">
+                    <span className="text-slate-500 dark:text-slate-400">{tr(lang, 'Chọn nguồn Camera', 'Camera Source')}</span>
+                    <select
+                      value={selectedDeviceId}
+                      onChange={(e) => {
+                        setSelectedDeviceId(e.target.value);
+                        if (mode === 'webcam') void startWebcam(e.target.value);
+                      }}
+                      className="glass-input w-full rounded-xl px-2.5 py-2"
+                    >
+                      <option value="">{tr(lang, 'Camera mặc định', 'Default Camera')}</option>
+                      {devices.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <div className="flex items-center gap-4 pt-2">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={camCfg.autoId}
+                      onChange={(e) => onUpdateCameraSettings({ autoId: e.target.checked })}
+                      className="w-4 h-4 accent-[#3B82F6]"
+                    />
+                    <span>{tr(lang, 'Tự nhận diện', 'Auto-ID')}</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={camCfg.recPeers}
+                      onChange={(e) => onUpdateCameraSettings({ recPeers: e.target.checked })}
+                      className="w-4 h-4 accent-[#3B82F6]"
+                    />
+                    <span>{tr(lang, 'Lưu đồng thời nhiều người', 'Save multi-person')}</span>
+                  </label>
+                </div>
+              </div>
+            )}
+          </GlassCard>
+        </div>
+
+        {/* Right: Futuristic Telemetry HUD Column */}
+        {!hideColumn && (
+          <div className="lg:col-span-5 space-y-4">
+            <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-5">
+              {/* SEI Live & Signal Quality Hero */}
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <p className="text-xs font-semibold text-blue-600 dark:text-cyan-400">
+                    {primaryMetric ? primaryMetric.studentName : tr(lang, 'Chưa có dữ liệu đo', 'No live measurement')}
+                  </p>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span
+                      className={`text-4xl sm:text-5xl font-bold font-mono tabular-nums ${
+                        !primaryMetric
+                          ? 'text-slate-400'
+                          : primaryMetric.sei >= 75
+                            ? 'text-emerald-500'
+                            : primaryMetric.sei >= 58
+                              ? 'text-amber-500'
+                              : 'text-rose-500'
+                      }`}
+                    >
+                      {primaryMetric ? primaryMetric.sei : '--'}
+                    </span>
+                    <span className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 font-mono">/ 100 SEI</span>
+                  </div>
+                </div>
+                <div className="text-right text-xs text-slate-500 dark:text-slate-400 space-y-1">
+                  <div className="font-mono font-bold text-amber-600 dark:text-amber-400">
+                    {primaryMetric
+                      ? `${tr(lang, 'Chu kỳ báo:', 'Cycle:')} ${primaryMetric.distractionStreak}/5`
+                      : tr(lang, 'Chờ camera', 'Standby')}
+                  </div>
+                  <div className="font-mono">{CONTEXT_LABELS[storage.classContext][lang]}</div>
+                </div>
+              </div>
+
+              {/* Signal Quality & Calibration Meter */}
+              <div className="glass-subtle rounded-2xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {tr(lang, 'Chất lượng tín hiệu & Hiệu chuẩn', 'Signal Quality & Calibration')}
+                  </span>
+                  <span
+                    className={`font-bold ${
+                      !primaryMetric
+                        ? 'text-slate-400'
+                        : primaryMetric.qualityOk
+                          ? 'text-emerald-500'
+                          : 'text-amber-500'
+                    }`}
+                  >
+                    {primaryMetric
+                      ? `${primaryMetric.qualityOk ? 'SIGNAL OK' : 'LOW SIGNAL'} · ${Math.round(primaryMetric.brightness)} lux · ${primaryMetric.calibrationFrames}/${primaryMetric.calibrationTarget}`
+                      : '--'}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      !primaryMetric
+                        ? 'bg-slate-400'
+                        : primaryMetric.qualityOk
+                          ? 'bg-gradient-to-r from-[#3B82F6] to-[#22D3EE]'
+                          : 'bg-amber-500'
+                    }`}
+                    style={{
+                      width: primaryMetric
+                        ? `${Math.min(100, Math.max(12, Math.round((primaryMetric.brightness / 140) * 100)))}%`
+                        : '0%',
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* 120-sample SEI Live Sparkline */}
+              <div className="glass-subtle rounded-2xl p-3.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1.5">
+                  <span>{tr(lang, 'Timeline chú ý 120 mẫu gần nhất', '120-sample live SEI timeline')}</span>
+                  <span className="font-mono tabular-nums">
+                    {primaryMetric?.personalSeiMean
+                      ? `${tr(lang, 'Mốc quen:', 'Baseline:')} ${primaryMetric.personalSeiMean}`
+                      : tr(lang, 'Chưa đủ mốc', 'No baseline')}
+                  </span>
+                </div>
+                <svg viewBox="0 0 300 54" className="w-full h-14 overflow-visible">
+                  <line x1="0" y1="21.6" x2="300" y2="21.6" stroke="currentColor" strokeOpacity="0.18" strokeDasharray="4 4" />
+                  {seiHistory.length >= 2 && (
+                    <polyline
+                      fill="none"
+                      stroke="#22D3EE"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      points={seiHistory
+                        .map((val, idx) => {
+                          const x = (idx / Math.max(1, seiHistory.length - 1)) * 300;
+                          const y = 52 - (val / 100) * 50;
+                          return `${x.toFixed(1)},${y.toFixed(1)}`;
+                        })
+                        .join(' ')}
+                    />
+                  )}
+                </svg>
+              </div>
+
+              {/* Live Alert Status & Hold Timers */}
+              <div className="space-y-2">
+                <div className="text-xs font-medium px-3.5 py-2.5 rounded-xl glass-subtle flex items-center gap-2">
+                  <Eye className="w-4 h-4 shrink-0 text-blue-600 dark:text-cyan-400" />
+                  <span>
+                    {primaryMetric?.alertMessage
+                      ? primaryMetric.alertMessage
+                      : mode === 'idle'
+                        ? tr(lang, 'Bấm Mở Camera hoặc Mô phỏng để đo đồng thời nhiều người.', 'Start Camera or Simulation to measure multiple people.')
+                        : liveObjects.some((o) => !o.isDistractor && o.category !== 'person')
+                          ? `${tr(lang, 'An toàn · Đang tập trung với đồ dùng học tập:', 'Safe · Focused with study items:')} ${Array.from(
+                              new Set(
+                                liveObjects
+                                  .filter((o) => !o.isDistractor && o.category !== 'person')
+                                  .map((o) => o.labelVi)
+                              )
+                            ).join(', ')}.`
+                          : tr(lang, 'Trạng thái mắt, miệng và tư thế đang trong ngưỡng tập trung.', 'Eyes, mouth, and posture are within focus range.')}
+                  </span>
+                </div>
+
+                {primaryMetric && primaryMetric.yawnHoldMs > 60 && (
+                  <div className="px-3.5 py-2 rounded-xl glass-subtle space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        {tr(lang, 'Đang mở miệng / ngáp', 'Mouth wide / Yawn timer')}
+                      </span>
+                      <span>
+                        {(primaryMetric.yawnHoldMs / 1000).toFixed(2)}s / {(YAWN_HOLD_TARGET_MS / 1000).toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-amber-500 transition-all"
+                        style={{ width: `${Math.min(100, (primaryMetric.yawnHoldMs / YAWN_HOLD_TARGET_MS) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {primaryMetric && (primaryMetric.headDownHoldMs || 0) >= 400 && (
+                  <div className="px-3.5 py-2 rounded-xl glass-subtle space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        {tr(lang, 'Đang cúi đầu (quá 10s = +1 lần mất TT)', 'Head bowed (>10s = +1 distraction)')}
+                      </span>
+                      <span>
+                        {((primaryMetric.headDownHoldMs || 0) / 1000).toFixed(1)}s / {(HEAD_DOWN_HOLD_TARGET_MS / 1000).toFixed(1)}s
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-rose-500 transition-all"
+                        style={{
+                          width: `${Math.min(100, ((primaryMetric.headDownHoldMs || 0) / HEAD_DOWN_HOLD_TARGET_MS) * 100)}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Biometric Telemetry Grid: EAR, MAR, Gaze, Head Pose, PERCLOS */}
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                {[
+                  {
+                    label: tr(lang, 'EAR (Mở mắt T/P)', 'EAR (Eye L/R)'),
+                    value: primaryMetric ? `${primaryMetric.earLeft} / ${primaryMetric.earRight}` : '--',
+                  },
+                  {
+                    label: tr(lang, 'MAR / Ngáp (0.5s)', 'MAR / Yawns'),
+                    value: primaryMetric ? `${primaryMetric.mar} · ${primaryMetric.yawnCount}x` : '--',
+                  },
+                  {
+                    label: tr(lang, 'Chớp mắt · BPM', 'Blinks · BPM'),
+                    value: primaryMetric ? `${primaryMetric.blinkCount} · ${primaryMetric.bpm}/ph` : '--',
+                  },
+                  {
+                    label: tr(lang, 'Góc đầu (Yaw/Pitch)', 'Head (Yaw/Pitch)'),
+                    value: primaryMetric ? `${primaryMetric.yawDeg}° / ${primaryMetric.pitchDeg}°` : '--',
+                  },
+                  {
+                    label: tr(lang, 'Hướng nhìn (H/V)', 'Gaze (H/V)'),
+                    value: primaryMetric ? `${primaryMetric.gazeH} / ${primaryMetric.gazeV}` : '--',
+                  },
+                  {
+                    label: tr(lang, 'Khoảng cách', 'Distance'),
+                    value: primaryMetric ? `${primaryMetric.distanceCm} cm` : '--',
+                  },
+                  {
+                    label: 'PERCLOS',
+                    value: primaryMetric ? `${(primaryMetric.perclos * 100).toFixed(1)}%` : '--',
+                  },
+                  {
+                    label: tr(lang, 'Mất tập trung phiên', 'Session Distractions'),
+                    value: primaryMetric ? `${primaryMetric.sessionDistractions} (${primaryMetric.distractionStreak}/5)` : '--',
+                  },
+                ].map((item) => (
+                  <div key={item.label} className="glass-subtle rounded-xl p-3">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">{item.label}</div>
+                    <div className="mt-1 text-sm font-bold font-mono tabular-nums">{item.value}</div>
+                  </div>
+                ))}
+              </div>
+
+              {/* YOLO Live In-Frame & Study-vs-Distractor Objects Summary */}
+              <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-blue-600 dark:text-cyan-400">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Box className="w-4 h-4" />
+                    <span>{tr(lang, 'Vật thể YOLO (2s vật gây mất TT = +1 lần)', 'YOLO Objects (2s distractor = +1 episode)')}</span>
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {liveObjects.length} {tr(lang, 'hiện tại', 'live')} · {(storage.objects || []).length} {tr(lang, 'đã lưu', 'saved')}
+                  </span>
+                </div>
+
+                {liveObjects.length > 0 ? (
+                  <div className="space-y-2">
+                    <div className="divide-y divide-slate-200/60 dark:divide-slate-700/50 rounded-xl glass-subtle px-3 py-1">
+                      {liveObjects.map((obj, oIdx) => {
+                        const sec = ((obj.holdMs || 0) / 1000).toFixed(1);
+                        const pct = Math.round(obj.confidence * 100);
+                        return (
+                          <div
+                            key={`${obj.key}-${oIdx}`}
+                            className="py-1.5 flex items-center justify-between gap-2 text-xs font-mono tabular-nums"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={
+                                  !obj.isDistractor
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-bold'
+                                    : obj.triggeredDistraction || obj.isPhone
+                                      ? 'text-rose-600 dark:text-rose-400 font-bold'
+                                      : 'text-amber-600 dark:text-amber-400 font-bold'
+                                }
+                              >
+                                {!obj.isDistractor ? '✓' : '⚠'}
+                              </span>
+                              <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                {obj.labelVi}
+                              </span>
+                              <span className="text-slate-400" aria-hidden="true">·</span>
+                              <span className="text-slate-500 dark:text-slate-400">{pct}%</span>
+                            </div>
+                            <span
+                              className={`shrink-0 text-[11px] font-semibold ${
+                                !obj.isDistractor
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : obj.triggeredDistraction || obj.isPhone
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {!obj.isDistractor
+                                ? tr(lang, 'An toàn · Tập trung', 'Safe · Focused')
+                                : obj.triggeredDistraction
+                                  ? tr(lang, 'MẤT TẬP TRUNG +1', 'DISTRACTED +1')
+                                  : `${sec}s / 2.0s`}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {liveObjects
+                      .filter((o) => o.isDistractor && !o.triggeredDistraction && (o.holdMs || 0) > 0)
+                      .map((o) => (
+                        <div key={`prog-${o.key}`} className="px-3 py-1.5 rounded-xl glass-subtle space-y-1">
+                          <div className="flex items-center justify-between text-[11px] font-mono">
+                            <span className="font-semibold text-amber-600 dark:text-amber-400">
+                              {tr(lang, 'Đang giữ vật gây mất tập trung:', 'Distractor timer:')} {o.labelVi}
+                            </span>
+                            <span>{((o.holdMs || 0) / 1000).toFixed(1)}s / 2.0s</span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full bg-amber-500 transition-all"
+                              style={{
+                                width: `${Math.min(100, ((o.holdMs || 0) / DISTRACTOR_OBJECT_HOLD_TARGET_MS) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {mode === 'idle'
+                      ? tr(lang, 'Mở Camera hoặc Mô phỏng — đồ dùng học tập (bút, sách, vở, laptop...) được xem là an toàn & đang tập trung.', 'Start Camera or Simulation — study items (pen, book, laptop...) count as Safe & Focused.')
+                      : tr(lang, 'Chưa phát hiện vật thể nào đang lọt vào khung hình.', 'No objects currently visible in frame.')}
+                  </p>
+                )}
+              </div>
+
+              {/* Multi-person Live Roster — Strict 1-to-1 Isolated Metrics & Inline Rename */}
+              {liveList.length > 0 && (
+                <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs font-semibold text-blue-600 dark:text-cyan-400">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Users className="w-4 h-4" />
+                      <span>{tr(lang, 'Khóa danh tính 1-1 (Không tráo mặt)', 'Strict 1-to-1 Multi-Face Lock')}</span>
+                    </span>
+                    <span className="font-mono">{liveList.length}</span>
+                  </div>
+                  <div className="space-y-2">
+                    {liveList.map((m, idx) => {
+                      const isRenaming = Boolean(m.studentId && renamingId === m.studentId);
+                      return (
+                        <div
+                          key={m.studentId || m.trackId || `face-card-${idx}`}
+                          className={`p-3 rounded-2xl text-xs space-y-2 transition-colors ${
+                            idx === activeFaceIdx
+                              ? 'bg-blue-500/12 border border-blue-500/40'
+                              : 'glass-subtle'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setActiveFaceIdx(idx)}
+                              className="font-bold text-left truncate hover:underline cursor-pointer"
+                            >
+                              #{idx + 1} · {m.studentName}
+                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {m.studentId && !isRenaming && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRenamingId(m.studentId);
+                                    setRenameDraft(m.studentName);
+                                  }}
+                                  aria-label="Rename person"
+                                  className="p-1 rounded-lg hover:bg-white/60 dark:hover:bg-slate-800/60 text-slate-500 hover:text-blue-600 cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <span className="font-mono tabular-nums font-bold">
+                                SEI {m.sei} · {m.distractionStreak}/5 · Ngáp {m.yawnCount}
+                              </span>
+                            </div>
+                          </div>
+
+                          {m.yawnHoldMs >= 120 && (
+                            <div className="h-1 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                              <div
+                                className="h-full bg-amber-500 transition-all"
+                                style={{ width: `${Math.min(100, (m.yawnHoldMs / YAWN_HOLD_TARGET_MS) * 100)}%` }}
+                              />
+                            </div>
+                          )}
+
+                          {isRenaming && m.studentId && (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                if (!renameDraft.trim()) return;
+                                await onRenameStudent(m.studentId!, renameDraft.trim());
+                                setRenamingId(null);
+                              }}
+                              className="flex items-center gap-1.5"
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                maxLength={64}
+                                className="glass-input flex-1 rounded-lg px-2.5 py-1 text-xs min-h-[34px]"
+                              />
+                              <button
+                                type="submit"
+                                className="px-2.5 py-1 rounded-lg bg-[#3B82F6] text-white text-xs font-semibold min-h-[34px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRenamingId(null)}
+                                className="px-2 py-1 rounded-lg glass-input text-xs min-h-[34px] cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </form>
+                          )}
+
+                          {storage.students.length > 0 && (
+                            <select
+                              value={trackAssignments[m.trackId] || m.studentId || ''}
+                              onChange={(e) => {
+                                const nextId = e.target.value;
+                                setTrackAssignments((prev) => {
+                                  const cleaned: Record<string, string> = {};
+                                  Object.entries(prev).forEach(([k, v]) => {
+                                    if (k !== m.trackId && v && v !== nextId) cleaned[k] = v;
+                                  });
+                                  if (nextId) cleaned[m.trackId] = nextId;
+                                  return cleaned;
+                                });
+                              }}
+                              className="glass-input w-full rounded-xl px-2.5 py-1.5 text-xs"
+                            >
+                              <option value="">{tr(lang, '-- Khóa nhận diện 1-1 tự động --', '-- Auto 1-to-1 Face Lock --')}</option>
+                              {storage.students.map((st) => (
+                                <option key={st.id} value={st.id}>
+                                  {st.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </GlassCard>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

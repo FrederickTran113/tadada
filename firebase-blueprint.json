@@ -1,0 +1,697 @@
+{
+  "entities": {
+    "UserAccountStorage": {
+      "title": "UserAccountStorage",
+      "description": "Isolated root storage document for a Google-authenticated account, containing user profile metadata, preferences, active classroom context, and recent activity logs.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address (PII, owner-only).",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Google account display name.",
+          "maxLength": 100
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Google account avatar URL.",
+          "maxLength": 512
+        },
+        "classContext": {
+          "type": "string",
+          "enum": ["lecture", "note_taking", "group_work", "exercise", "qa"],
+          "description": "Active classroom context mode.",
+          "maxLength": 32
+        },
+        "settings": {
+          "type": "object",
+          "description": "User application, threshold, and camera preferences."
+        },
+        "activity": {
+          "type": "array",
+          "description": "Bounded log of up to 40 recent storage actions."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "classContext", "settings", "activity", "createdAt", "updatedAt"]
+    },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Manually added student/person profile inside a Google account's isolated Storage, holding personal habit baselines, face vector signatures, and cumulative 5-episode distraction counters.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique student identifier within the owner's storage.",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning Google account.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Student full name.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "birthYear": {
+          "type": "integer",
+          "description": "Birth year."
+        },
+        "gender": {
+          "type": "string",
+          "enum": ["Nam", "Nữ", "Khác"],
+          "description": "Gender label.",
+          "maxLength": 16
+        },
+        "className": {
+          "type": "string",
+          "description": "Group or class label.",
+          "maxLength": 32
+        },
+        "consent": {
+          "type": "object",
+          "description": "Consent record for storing face recognition signatures."
+        },
+        "faceSignatureMaps": {
+          "type": "array",
+          "description": "Up to 14 facial geometry vector maps ({ vec: number[] }) for auto-ID."
+        },
+        "habitBaseline": {
+          "type": "object",
+          "description": "Personal biometric habit baseline (SEI, EAR, MAR, BPM, head pose, typed research notes, bounded vector handwrittenNotes, and auto-evaluated habit description)."
+        },
+        "stats": {
+          "type": "object",
+          "description": "Aggregated measurement statistics and 5-episode distraction streak."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "name", "birthYear", "gender", "className", "consent", "faceSignatureMaps", "habitBaseline", "stats", "createdAt", "updatedAt"]
+    },
+    "MeasurementSession": {
+      "title": "MeasurementSession",
+      "description": "Completed focus monitoring session stored per student for time-series charting and background focus bot analysis.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique session identifier.",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning Google account.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentId": {
+          "type": "string",
+          "description": "Parent student ID.",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Snapshot of student name.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "className": {
+          "type": "string",
+          "description": "Group or class label.",
+          "maxLength": 32
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO start timestamp.",
+          "maxLength": 40
+        },
+        "endedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO end timestamp.",
+          "maxLength": 40
+        },
+        "durationMin": {
+          "type": "number",
+          "description": "Duration in minutes."
+        },
+        "validMin": {
+          "type": "number",
+          "description": "Valid measured minutes."
+        },
+        "avgSei": {
+          "type": "number",
+          "description": "Average Student Engagement Index (0-100)."
+        },
+        "minSei": {
+          "type": "number",
+          "description": "Minimum SEI in session."
+        },
+        "maxSei": {
+          "type": "number",
+          "description": "Maximum SEI in session."
+        },
+        "avgEar": {
+          "type": "number",
+          "description": "Average Eye Aspect Ratio."
+        },
+        "avgMar": {
+          "type": "number",
+          "description": "Average Mouth Aspect Ratio."
+        },
+        "avgBpm": {
+          "type": "number",
+          "description": "Average blink rate per minute."
+        },
+        "perclos": {
+          "type": "number",
+          "description": "Percentage of eye closure."
+        },
+        "avgDistanceCm": {
+          "type": "number",
+          "description": "Average distance to camera in cm."
+        },
+        "distractionsInSession": {
+          "type": "integer",
+          "description": "Total distraction episodes recorded in this session."
+        },
+        "alertsTriggered": {
+          "type": "integer",
+          "description": "Number of 5-episode alerts triggered during this session."
+        },
+        "context": {
+          "type": "string",
+          "enum": ["lecture", "note_taking", "group_work", "exercise", "qa"],
+          "description": "Classroom context during measurement.",
+          "maxLength": 32
+        },
+        "identitySource": {
+          "type": "string",
+          "enum": ["manual", "face", "sim"],
+          "description": "How identity was assigned.",
+          "maxLength": 16
+        },
+        "series": {
+          "type": "array",
+          "description": "Bounded time-series points ({ minute, sei }) up to 120 samples."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Session notes.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "studentId",
+        "studentName",
+        "className",
+        "startedAt",
+        "endedAt",
+        "durationMin",
+        "validMin",
+        "avgSei",
+        "minSei",
+        "maxSei",
+        "avgEar",
+        "avgMar",
+        "avgBpm",
+        "perclos",
+        "avgDistanceCm",
+        "distractionsInSession",
+        "alertsTriggered",
+        "context",
+        "identitySource",
+        "series",
+        "notes",
+        "createdAt"
+      ]
+    },
+    "AlertRecord": {
+      "title": "AlertRecord",
+      "description": "Per-person distraction notification triggered every 5 distraction episodes and saved in Storage.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique alert identifier.",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning Google account.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentId": {
+          "type": "string",
+          "description": "Associated student ID.",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Associated student name.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "DROWSY",
+            "LOOK_AWAY",
+            "VISUAL_DRIFT",
+            "YAWN",
+            "PERCLOS_HIGH",
+            "LOW_VS_PERSONAL",
+            "TIC_PATTERN",
+            "CONTEXT_DEVIATION",
+            "PHONE_DETECTED",
+            "OBJECT_DISTRACTION",
+            "HEAD_DOWN"
+          ],
+          "description": "Dominant distraction reason.",
+          "maxLength": 32
+        },
+        "level": {
+          "type": "integer",
+          "description": "Alert severity 1-3."
+        },
+        "episodeMilestone": {
+          "type": "integer",
+          "description": "Cumulative 5-episode distraction milestone (5, 10, 15, ...)."
+        },
+        "message": {
+          "type": "string",
+          "description": "Notification message text.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "sei": {
+          "type": "number",
+          "description": "SEI score when alert triggered."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO event timestamp.",
+          "maxLength": 40
+        },
+        "seen": {
+          "type": "boolean",
+          "description": "Whether the user acknowledged this notification."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "studentId", "studentName", "type", "level", "episodeMilestone", "message", "sei", "timestamp", "seen", "createdAt", "updatedAt"]
+    },
+    "AiAnalysisReport": {
+      "title": "AiAnalysisReport",
+      "description": "Stored background focus bot analysis report with time-series summary for a student or the full roster.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique analysis report identifier.",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning Google account.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["student", "all"],
+          "description": "Whether analysis covers one student or all students.",
+          "maxLength": 16
+        },
+        "studentId": {
+          "type": "string",
+          "description": "Student ID or ALL.",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Student name or roster label.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "summary": {
+          "type": "string",
+          "description": "Deep narrative focus assessment from the background focus bot.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "trendDirection": {
+          "type": "string",
+          "enum": ["improving", "stable", "declining", "mixed"],
+          "description": "Overall focus trend over time.",
+          "maxLength": 16
+        },
+        "focusScoreAvg": {
+          "type": "number",
+          "description": "Mean SEI across analyzed sessions."
+        },
+        "peakWindow": {
+          "type": "string",
+          "description": "Time or period window with strongest focus.",
+          "maxLength": 240
+        },
+        "distractionPattern": {
+          "type": "string",
+          "description": "Observed pattern of 5-episode distraction alerts.",
+          "maxLength": 600
+        },
+        "recommendations": {
+          "type": "array",
+          "description": "Up to 8 actionable habit recommendations."
+        },
+        "timelinePoints": {
+          "type": "array",
+          "description": "Up to 60 time-series points ({ label, sei, alerts }) for charting."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "targetType", "studentId", "studentName", "summary", "trendDirection", "focusScoreAvg", "peakWindow", "distractionPattern", "recommendations", "timelinePoints", "createdAt"]
+    },
+    "DetectedObjectRecord": {
+      "title": "DetectedObjectRecord",
+      "description": "YOLO/COCO detected object tracked live in-frame and persisted cumulatively in the Google account's Storage.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Sanitized object key (e.g. obj_cell_phone).",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning Google account.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "description": "Raw COCO object class name.",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "labelVi": {
+          "type": "string",
+          "description": "Vietnamese object display label.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "currentlyInFrame": {
+          "type": "boolean",
+          "description": "Whether this object class is currently visible in the camera frame."
+        },
+        "detectionCount": {
+          "type": "integer",
+          "description": "Cumulative number of appearance episodes."
+        },
+        "maxConfidence": {
+          "type": "number",
+          "description": "Peak detection confidence (0..1)."
+        },
+        "isDistractor": {
+          "type": "boolean",
+          "description": "Whether this object triggers distraction warnings (e.g. cell phone)."
+        },
+        "firstSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of first appearance.",
+          "maxLength": 40
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of most recent appearance.",
+          "maxLength": 40
+        },
+        "lastExitedAt": {
+          "type": "string",
+          "description": "ISO timestamp when object last left the frame, or empty string if still present.",
+          "maxLength": 40
+        },
+        "recentAppearances": {
+          "type": "array",
+          "description": "Bounded log of up to 10 recent appearances ({ seenAt, confidence })."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "category", "labelVi", "currentlyInFrame", "detectionCount", "maxConfidence", "isDistractor", "firstSeenAt", "lastSeenAt", "lastExitedAt", "recentAppearances", "createdAt", "updatedAt"]
+    },
+    "TeacherInvite": {
+      "title": "TeacherInvite",
+      "description": "Gmail invitation allowing a colleague with the teacher role to accept and collaborate on the owner's shared Firestore Storage.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Deterministic or unique invite identifier.",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the Storage owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified lowercase email of the Storage owner.",
+          "maxLength": 160
+        },
+        "ownerDisplayName": {
+          "type": "string",
+          "description": "Display name of the Storage owner.",
+          "maxLength": 100
+        },
+        "className": {
+          "type": "string",
+          "description": "Classroom/group label of the shared Storage.",
+          "maxLength": 32
+        },
+        "invitedEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Normalized lowercase Gmail address of the invited teacher.",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "enum": ["teacher"],
+          "description": "Granted collaborator role.",
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "active"],
+          "description": "Invitation lifecycle status.",
+          "maxLength": 16
+        },
+        "teacherUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the invited teacher once accepted (empty string while pending).",
+          "maxLength": 128
+        },
+        "teacherDisplayName": {
+          "type": "string",
+          "description": "Display name of the invited teacher once accepted.",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "ownerUid", "ownerEmail", "ownerDisplayName", "className", "invitedEmail", "role", "status", "teacherUid", "teacherDisplayName", "createdAt", "updatedAt"]
+    },
+    "StorageMember": {
+      "title": "StorageMember",
+      "description": "Authorized teacher membership record under /users/{userId}/members/{memberUid} granting shared Storage access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the teacher member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the Storage owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified lowercase Gmail of the teacher member.",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the teacher member.",
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["teacher"],
+          "description": "Assigned collaborative role.",
+          "maxLength": 16
+        },
+        "inviteId": {
+          "type": "string",
+          "description": "Backing TeacherInvite document ID.",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when teacher accepted invite."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "ownerId", "email", "displayName", "role", "inviteId", "joinedAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccountStorage" },
+      "description": "Root storage and settings for an authenticated Google account (shared with accepted teachers)."
+    },
+    "/users/{userId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/StorageMember" },
+      "description": "Authorized teachers granted collaborative access to userId's Storage."
+    },
+    "/users/{userId}/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Student profiles, personal habit baselines, and face signatures owned by userId."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/MeasurementSession" },
+      "description": "Saved focus measurement sessions owned by userId."
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/AlertRecord" },
+      "description": "Per-person 5-episode distraction notifications owned by userId."
+    },
+    "/users/{userId}/analyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/AiAnalysisReport" },
+      "description": "Background focus bot analysis reports owned by userId."
+    },
+    "/users/{userId}/objects/{objectId}": {
+      "schema": { "$ref": "#/entities/DetectedObjectRecord" },
+      "description": "Live in-frame and cumulative history of detected COCO objects owned by userId."
+    },
+    "/teacherInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/TeacherInvite" },
+      "description": "Gmail invitations from Storage owners to teachers for shared classroom Storage access."
+    }
+  }
+}
