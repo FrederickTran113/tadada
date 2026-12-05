@@ -2,5 +2,5 @@
   "name": "FocusChange AI",
   "description": "Phần mềm theo dõi trạng thái tập trung học sinh qua camera theo phong cách Glassmorphism, tích hợp mục Storage lưu trữ thói quen & dữ liệu từng người trên cả máy tính và điện thoại.",
   "requestFramePermissions": ["camera", "microphone"],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

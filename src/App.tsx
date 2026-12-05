@@ -26,7 +26,12 @@ import {
 import type {
   ActivityLogEntry,
   AlertRecord,
+  BotChatMessage,
   ClassContextId,
+  ObjectEvaluationSource,
+  ObjectInteractionContext,
+  ObjectPrimaryGroup,
+  ObjectRole,
   StorageRole,
   StorageSnapshot,
   StudentProfile,
@@ -59,18 +64,28 @@ import {
   upsertDetectedObjectDoc,
 } from './lib/firestoreStorage';
 import {
+  buildInteractionSignature,
+  callServerObjectPromptEvaluator,
   computeGlobalEvalSignature,
   computeStudentEvalSignature,
+  evaluateObjectContextWithBot,
   evaluateRosterOverall,
   evaluateStudentForStorage,
+  formatBotObjectContextChatMessage,
+  shouldTriggerGeminiObjectPrompt,
 } from './lib/backgroundBot';
 import { applySessionToStudent, createNewStudent } from './lib/storageClient';
 import { AuthGate } from './components/AuthGate';
 import { GlassButton } from './components/GlassTouch';
 import { SkeletonView } from './components/DashboardPrimitives';
 import { OverviewView } from './components/OverviewView';
-import { CameraView, type LiveTimelineSample, type MultiCommitItem } from './components/CameraView';
-import { getDistractorGroupVi } from './lib/objectLabels';
+import {
+  CameraView,
+  type BotLiveObjectVerdict,
+  type LiveTimelineSample,
+  type MultiCommitItem,
+} from './components/CameraView';
+import { getDistractorGroupVi, getPrimaryGroupLabelVi } from './lib/objectLabels';
 import {
   DEFAULT_WALLPAPER_PREFS,
   loadWallpaperPrefs,
@@ -149,6 +164,22 @@ export default function App() {
   const botSyncInFlightRef = useRef(false);
   const syncedStudentSigsRef = useRef<Record<string, string>>({});
   const syncedGlobalSigRef = useRef<string>('');
+  const [botChatMessages, setBotChatMessages] = useState<BotChatMessage[]>(() => [
+    {
+      id: 'BOT_WELCOME',
+      role: 'bot',
+      text: 'Xin chào! Tôi là Trợ lý ảo thông minh (Chatbox chạy ngầm). Tôi tự động phân tích ngữ cảnh tương tác đồ vật (Vật dụng học tập · Đồ trang trí/Gia dụng an toàn · Vật gây mất tập trung), vẽ sơ đồ SEI kèm cột cảnh báo, và đồng bộ lý do vào Storage.',
+      timestamp: new Date().toISOString(),
+    },
+  ]);
+  const [botObjectVerdicts, setBotObjectVerdicts] = useState<Record<string, BotLiveObjectVerdict>>({});
+  const botObjectVerdictsRef = useRef<Record<string, BotLiveObjectVerdict>>({});
+  botObjectVerdictsRef.current = botObjectVerdicts;
+  const [botPromptError, setBotPromptError] = useState('');
+  const objectPromptCooldownRef = useRef<Record<string, { atMs: number; sig: string }>>({});
+  const objectPromptInFlightRef = useRef<Set<string>>(new Set());
+  const lastBotChatObjectSigRef = useRef<Record<string, { sig: string; atMs: number }>>({});
+  const lastPromptErrorMsgRef = useRef<string>('');
 
   const targetStorageUid = activeStorageUid || user?.uid || '';
   const currentRole: StorageRole =
@@ -189,6 +220,12 @@ export default function App() {
         setActiveTab('overview');
         syncedStudentSigsRef.current = {};
         syncedGlobalSigRef.current = '';
+        setBotObjectVerdicts({});
+        setBotPromptError('');
+        objectPromptCooldownRef.current = {};
+        objectPromptInFlightRef.current.clear();
+        lastBotChatObjectSigRef.current = {};
+        lastPromptErrorMsgRef.current = '';
       } else {
         setActiveStorageUid(nextUser.uid);
       }
@@ -262,6 +299,12 @@ export default function App() {
     setLiveStreamSeries([]);
     syncedStudentSigsRef.current = {};
     syncedGlobalSigRef.current = '';
+    setBotObjectVerdicts({});
+    setBotPromptError('');
+    objectPromptCooldownRef.current = {};
+    objectPromptInFlightRef.current.clear();
+    lastBotChatObjectSigRef.current = {};
+    lastPromptErrorMsgRef.current = '';
 
     void (async () => {
       try {
@@ -585,18 +628,231 @@ export default function App() {
       isDistractor: boolean;
       incrementCount: boolean;
       currentlyInFrame: boolean;
+      interactionContext?: ObjectInteractionContext;
     }) => {
       if (!user || !targetStorageUid) return;
+      const lang = storageRef.current?.settings.lang || 'vi';
       const existing = storageRef.current?.objects.find((o) => o.id === payload.id) || null;
-      await upsertDetectedObjectDoc(targetStorageUid, { ...payload, existing });
-      if (!existing || (payload.isDistractor && payload.incrementCount)) {
+
+      const ctx: ObjectInteractionContext =
+        payload.interactionContext ||
+        (() => {
+          const fallbackEval = evaluateObjectContextWithBot({
+            category: payload.category,
+            confidence: payload.confidence,
+            nearHandPinch: false,
+            nearWrist: false,
+            nearFaceOrMouth: false,
+            gazeDirectedAtObject: false,
+            hasStudyToolsNearby: false,
+            studentHeadDownOrFocused: false,
+            lang,
+          });
+          return {
+            primaryGroup: fallbackEval.primaryGroup,
+            subRole: fallbackEval.objectRole,
+            isBeingUsed: fallbackEval.isBeingUsed,
+            usageStatus: fallbackEval.usageStatus,
+            usageVerdictVi: fallbackEval.usageVerdictVi,
+            nearHandPinch: false,
+            nearWrist: false,
+            nearFaceOrMouth: false,
+            gazeDirectedAtObject: false,
+            hasStudyToolsNearby: false,
+            studentHeadDownOrFocused: false,
+            classContext: storageRef.current?.classContext || 'lecture',
+            surfaceSide: 'unknown',
+          };
+        })();
+
+      const currentSig = buildInteractionSignature(ctx);
+      const nowMs = Date.now();
+      const cachedVerdict = botObjectVerdictsRef.current[payload.id];
+      const useCachedGemini = Boolean(
+        cachedVerdict &&
+          nowMs - cachedVerdict.updatedAtMs <= 60_000 &&
+          cachedVerdict.interactionSig === currentSig &&
+          cachedVerdict.evaluatedBy === 'gemini_prompt'
+      );
+
+      const resolvedPrimaryGroup: ObjectPrimaryGroup = useCachedGemini
+        ? cachedVerdict.primaryGroup
+        : ctx.primaryGroup;
+      const resolvedSubRole: ObjectRole = useCachedGemini ? cachedVerdict.subRole : ctx.subRole;
+      const resolvedIsDistractor: boolean = useCachedGemini
+        ? cachedVerdict.isDistractor
+        : payload.isDistractor;
+      const resolvedIsBeingUsed: boolean = useCachedGemini
+        ? cachedVerdict.isBeingUsed
+        : ctx.isBeingUsed;
+      const resolvedReasonVi: string = (
+        useCachedGemini ? cachedVerdict.reasonVi : ctx.usageVerdictVi || payload.labelVi
+      )
+        .trim()
+        .slice(0, 240);
+      const resolvedEvaluatedBy: ObjectEvaluationSource = useCachedGemini
+        ? 'gemini_prompt'
+        : 'local_context';
+
+      await upsertDetectedObjectDoc(targetStorageUid, {
+        ...payload,
+        isDistractor: resolvedIsDistractor,
+        primaryGroup: resolvedPrimaryGroup,
+        subRole: resolvedSubRole,
+        botReasonVi: resolvedReasonVi,
+        evaluatedBy: resolvedEvaluatedBy,
+        existing,
+      });
+
+      const chatSig = `${resolvedPrimaryGroup}|${resolvedIsDistractor}|${resolvedIsBeingUsed}|${resolvedEvaluatedBy}`;
+      const prevChat = lastBotChatObjectSigRef.current[payload.id];
+      const shouldAppendChat =
+        !existing ||
+        !prevChat ||
+        (prevChat.sig !== chatSig && nowMs - prevChat.atMs >= 18_000) ||
+        (payload.incrementCount && nowMs - prevChat.atMs >= 20_000);
+
+      if (shouldAppendChat) {
+        lastBotChatObjectSigRef.current[payload.id] = { sig: chatSig, atMs: nowMs };
+        const localChatMsg = formatBotObjectContextChatMessage({
+          labelVi: payload.labelVi,
+          category: payload.category,
+          confidence: payload.confidence,
+          primaryGroup: resolvedPrimaryGroup,
+          subRole: resolvedSubRole,
+          isDistractor: resolvedIsDistractor,
+          isBeingUsed: resolvedIsBeingUsed,
+          reasonVi: resolvedReasonVi,
+          evaluatedBy: resolvedEvaluatedBy,
+          studentName: ctx.studentName,
+          lang,
+        });
+        setBotChatMessages((prev) => [...prev.slice(-24), localChatMsg]);
+
+        const groupTitle = getPrimaryGroupLabelVi(resolvedPrimaryGroup, lang);
         await appendActivity(
-          'YOLO Vision',
-          payload.isDistractor
-            ? `Ghi nhận vật gây mất tập trung: ${payload.labelVi}`
-            : `Đồ dùng học tập (An toàn · Tập trung): ${payload.labelVi}`,
-          `${payload.labelVi} (${Math.round(payload.confidence * 100)}%)`
+          'Trợ lý ảo thông minh',
+          `${groupTitle}: ${payload.labelVi}`,
+          `${resolvedReasonVi} (${Math.round(payload.confidence * 100)}%)`
         );
+      }
+
+      const cooldownEntry = objectPromptCooldownRef.current[payload.id];
+      const shouldCallPrompt =
+        !objectPromptInFlightRef.current.has(payload.id) &&
+        shouldTriggerGeminiObjectPrompt({
+          category: payload.category,
+          existing,
+          context: ctx,
+          lastPromptedAtMs: cooldownEntry?.atMs || 0,
+          lastPromptSig: cooldownEntry?.sig,
+          nowMs,
+        });
+
+      if (shouldCallPrompt) {
+        objectPromptInFlightRef.current.add(payload.id);
+        objectPromptCooldownRef.current[payload.id] = { atMs: nowMs, sig: currentSig };
+        const storageUidSnapshot = targetStorageUid;
+
+        void (async () => {
+          try {
+            const aiResult = await callServerObjectPromptEvaluator({
+              category: payload.category,
+              labelVi: payload.labelVi,
+              confidence: payload.confidence,
+              context: ctx,
+              lang,
+            });
+
+            setBotPromptError('');
+            lastPromptErrorMsgRef.current = '';
+
+            const verdict: BotLiveObjectVerdict = {
+              primaryGroup: aiResult.primaryGroup,
+              subRole: aiResult.subRole,
+              isDistractor: aiResult.isDistractor,
+              isBeingUsed: Boolean(aiResult.isInteracting),
+              reasonVi: aiResult.reasonVi,
+              evaluatedBy: 'gemini_prompt',
+              updatedAtMs: Date.now(),
+              interactionSig: currentSig,
+            };
+
+            setBotObjectVerdicts((prev) => ({
+              ...prev,
+              [payload.id]: verdict,
+            }));
+
+            const latestExisting =
+              storageRef.current?.objects.find((o) => o.id === payload.id) || existing;
+
+            await upsertDetectedObjectDoc(storageUidSnapshot, {
+              id: payload.id,
+              category: payload.category,
+              labelVi: payload.labelVi,
+              confidence: payload.confidence,
+              isDistractor: aiResult.isDistractor,
+              primaryGroup: aiResult.primaryGroup,
+              subRole: aiResult.subRole,
+              botReasonVi: aiResult.reasonVi,
+              evaluatedBy: 'gemini_prompt',
+              incrementCount: false,
+              currentlyInFrame: payload.currentlyInFrame,
+              existing: latestExisting,
+            });
+
+            const aiChatMsg = formatBotObjectContextChatMessage({
+              labelVi: payload.labelVi,
+              category: payload.category,
+              confidence: payload.confidence,
+              primaryGroup: aiResult.primaryGroup,
+              subRole: aiResult.subRole,
+              isDistractor: aiResult.isDistractor,
+              isBeingUsed: Boolean(aiResult.isInteracting),
+              reasonVi: aiResult.reasonVi,
+              evaluatedBy: 'gemini_prompt',
+              studentName: ctx.studentName,
+              lang,
+            });
+            lastBotChatObjectSigRef.current[payload.id] = {
+              sig: `${aiResult.primaryGroup}|${aiResult.isDistractor}|${Boolean(aiResult.isInteracting)}|gemini_prompt`,
+              atMs: Date.now(),
+            };
+            setBotChatMessages((prev) => [...prev.slice(-24), aiChatMsg]);
+
+            const groupTitle = getPrimaryGroupLabelVi(aiResult.primaryGroup, lang);
+            await appendActivity(
+              'AI Prompt · Trợ lý ảo',
+              `${groupTitle}: ${payload.labelVi}`,
+              aiResult.reasonVi
+            );
+          } catch (err) {
+            const errText =
+              err instanceof Error
+                ? err.message
+                : tr(
+                    lang,
+                    'Không thể gọi AI Prompt phân tích ngữ cảnh đồ vật.',
+                    'Could not call server AI Prompt for object context evaluation.'
+                  );
+            setBotPromptError(errText);
+            if (lastPromptErrorMsgRef.current !== errText) {
+              lastPromptErrorMsgRef.current = errText;
+              const noticeMsg: BotChatMessage = {
+                id: `BOT_ERR_${Date.now()}_${Math.floor(Math.random() * 999)}`,
+                role: 'bot',
+                text:
+                  lang === 'en'
+                    ? `[AI Prompt Notice] Could not evaluate "${payload.labelVi}" via Gemini server: ${errText}`
+                    : `[Thông báo AI Prompt] Không thể phân tích "${payload.labelVi}" qua máy chủ Gemini: ${errText}`,
+                timestamp: new Date().toISOString(),
+              };
+              setBotChatMessages((prev) => [...prev.slice(-24), noticeMsg]);
+            }
+          } finally {
+            objectPromptInFlightRef.current.delete(payload.id);
+          }
+        })();
       }
     },
     [appendActivity, targetStorageUid, user]
@@ -1693,6 +1949,7 @@ export default function App() {
               <CameraView
                 storage={storage}
                 selectedStudentId={selectedStudentId}
+                botObjectVerdicts={botObjectVerdicts}
                 onSelectStudent={setSelectedStudentId}
                 onAddStudent={handleAddStudentByName}
                 onAutoRegisterPerson={handleAutoRegisterPerson}
@@ -1781,6 +2038,9 @@ export default function App() {
                       storage={storage}
                       selectedStudentId={selectedStudentId}
                       liveStreamSeries={liveStreamSeries}
+                      chatMessages={botChatMessages}
+                      onSetChatMessages={setBotChatMessages}
+                      externalBotError={botPromptError}
                       onSelectStudent={setSelectedStudentId}
                       onRunBotSync={(targetId) => syncBotEvaluations(targetId, true)}
                     />

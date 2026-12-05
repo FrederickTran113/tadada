@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { type Dispatch, type SetStateAction, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -32,6 +32,7 @@ import type {
 } from '../types';
 import { tr } from '../lib/i18n';
 import { formatRecognizedObjectsReply, processBackgroundBotCommand } from '../lib/backgroundBot';
+import { getPrimaryGroupLabelVi } from '../lib/objectLabels';
 import { recognizeObjectsInImageFile } from '../lib/objectRecognition';
 import {
   createNewStudent,
@@ -550,6 +551,9 @@ interface AnalysisViewProps {
   storage: StorageSnapshot;
   selectedStudentId: string;
   liveStreamSeries?: LiveStreamPoint[];
+  chatMessages?: BotChatMessage[];
+  onSetChatMessages?: Dispatch<SetStateAction<BotChatMessage[]>>;
+  externalBotError?: string;
   onSelectStudent: (id: string) => void;
   onRunBotSync: (targetId: string) => Promise<void>;
 }
@@ -689,6 +693,9 @@ export function AnalysisView({
   storage,
   selectedStudentId,
   liveStreamSeries = [],
+  chatMessages: externalChatMessages,
+  onSetChatMessages,
+  externalBotError,
   onSelectStudent,
   onRunBotSync,
 }: AnalysisViewProps) {
@@ -702,7 +709,7 @@ export function AnalysisView({
   const [botError, setBotError] = useState('');
   const [chatInput, setChatInput] = useState('');
   const objectImageInputRef = useRef<HTMLInputElement | null>(null);
-  const [chatMessages, setChatMessages] = useState<BotChatMessage[]>(() => [
+  const [localChatMessages, setLocalChatMessages] = useState<BotChatMessage[]>(() => [
     {
       id: 'BOT_WELCOME',
       role: 'bot',
@@ -714,6 +721,10 @@ export function AnalysisView({
       timestamp: new Date().toISOString(),
     },
   ]);
+
+  const chatMessages = externalChatMessages ?? localChatMessages;
+  const setChatMessages = onSetChatMessages ?? setLocalChatMessages;
+  const visibleBotError = botError || externalBotError || '';
 
   const effectiveTarget =
     targetId === 'ALL' || storage.students.some((s) => s.id === targetId)
@@ -1083,9 +1094,9 @@ export function AnalysisView({
         }
       />
 
-      {botError && (
+      {visibleBotError && (
         <div className="rounded-2xl px-4 py-3 text-xs sm:text-sm bg-rose-500/12 border border-rose-500/30 text-rose-700 dark:text-rose-300">
-          {botError}
+          {visibleBotError}
         </div>
       )}
 
@@ -1789,11 +1800,33 @@ export function AnalysisView({
                       : 'glass-panel mr-4 sm:mr-10'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px] opacity-75">
-                    <span className="font-bold">
-                      {msg.role === 'user' ? tr(lang, 'Bạn', 'You') : 'Focus Bot'}
-                    </span>
-                    <span className="font-mono tabular-nums">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] opacity-85">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold">
+                        {msg.role === 'user'
+                          ? tr(lang, 'Bạn', 'You')
+                          : tr(lang, 'Trợ lý ảo thông minh', 'Smart Assistant')}
+                      </span>
+                      {msg.evaluatedBy === 'gemini_prompt' && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/35 text-cyan-700 dark:text-cyan-300 font-semibold text-[10px]">
+                          AI Prompt
+                        </span>
+                      )}
+                      {msg.primaryGroup && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md border font-semibold text-[10px] ${
+                            msg.primaryGroup === 'distractor'
+                              ? 'bg-rose-500/15 border-rose-500/35 text-rose-700 dark:text-rose-300'
+                              : msg.primaryGroup === 'decor'
+                                ? 'bg-sky-500/15 border-sky-500/35 text-sky-700 dark:text-sky-300'
+                                : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          {getPrimaryGroupLabelVi(msg.primaryGroup, lang)}
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-mono tabular-nums opacity-75">
                       {new Date(msg.timestamp).toLocaleTimeString(lang === 'en' ? 'en-US' : 'vi-VN', {
                         hour: '2-digit',
                         minute: '2-digit',
@@ -1816,13 +1849,21 @@ export function AnalysisView({
                           alt="Object detection result"
                           className="w-full h-auto block"
                         />
-                        {(msg.detectedItems || []).map((item, idx) =>
-                          item.bbox ? (
+                        {(msg.detectedItems || []).map((item, idx) => {
+                          if (!item.bbox) return null;
+                          const isNeutralSafe =
+                            !item.isDistractor &&
+                            (item.objectRole === 'decor' ||
+                              item.objectRole === 'household' ||
+                              item.usageStatus === 'unused_background');
+                          return (
                             <div
                               key={`${item.category}-${idx}`}
                               className={`absolute border-2 rounded-md pointer-events-none ${
                                 !item.isDistractor
-                                  ? 'border-emerald-400 bg-emerald-500/10'
+                                  ? isNeutralSafe
+                                    ? 'border-sky-400 bg-sky-500/10'
+                                    : 'border-emerald-400 bg-emerald-500/10'
                                   : item.category === 'cell phone'
                                     ? 'border-rose-500 bg-rose-500/10'
                                     : 'border-amber-400 bg-amber-500/10'
@@ -1837,62 +1878,88 @@ export function AnalysisView({
                               <span
                                 className={`inline-block px-1.5 py-0.5 text-[10px] font-bold text-white rounded-br-md whitespace-nowrap ${
                                   !item.isDistractor
-                                    ? 'bg-emerald-600/95'
+                                    ? isNeutralSafe
+                                      ? 'bg-sky-600/95'
+                                      : 'bg-emerald-600/95'
                                     : item.category === 'cell phone'
                                       ? 'bg-rose-600/95'
                                       : 'bg-amber-600/95'
                                 }`}
                               >
-                                {!item.isDistractor ? '✓ ' : '⚠ '}
+                                {!item.isDistractor ? (isNeutralSafe ? '🏠 ' : '✓ ') : '⚠ '}
                                 {item.labelVi} {Math.round(item.confidence * 100)}%
                               </span>
                             </div>
-                          ) : null
-                        )}
+                          );
+                        })}
                       </div>
 
                       {msg.detectedItems && msg.detectedItems.length > 0 && (
                         <div className="divide-y divide-slate-200/60 dark:divide-slate-700/50 rounded-xl glass-subtle px-3 py-1">
-                          {msg.detectedItems.map((item, idx) => (
-                            <div
-                              key={`tag-${item.category}-${idx}`}
-                              className="py-1 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums"
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <span
-                                  className={
-                                    !item.isDistractor
-                                      ? 'text-emerald-600 dark:text-emerald-400 font-bold'
-                                      : item.category === 'cell phone'
-                                        ? 'text-rose-600 dark:text-rose-400 font-bold'
-                                        : 'text-amber-600 dark:text-amber-400 font-bold'
-                                  }
-                                >
-                                  {!item.isDistractor ? '✓' : '⚠'}
-                                </span>
-                                <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                                  {item.labelVi}
-                                </span>
-                                <span className="text-slate-400" aria-hidden="true">·</span>
-                                <span className="text-slate-500 dark:text-slate-400">
-                                  {Math.round(item.confidence * 100)}%
-                                </span>
-                              </div>
-                              <span
-                                className={`shrink-0 font-semibold ${
-                                  !item.isDistractor
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : item.category === 'cell phone'
-                                      ? 'text-rose-600 dark:text-rose-400'
-                                      : 'text-amber-600 dark:text-amber-400'
-                                }`}
+                          {msg.detectedItems.map((item, idx) => {
+                            const isNeutralSafe =
+                              !item.isDistractor &&
+                              (item.objectRole === 'decor' ||
+                                item.objectRole === 'household' ||
+                                item.usageStatus === 'unused_background');
+                            return (
+                              <div
+                                key={`tag-${item.category}-${idx}`}
+                                className="py-1.5 space-y-0.5 text-[11px] font-mono tabular-nums"
                               >
-                                {!item.isDistractor
-                                  ? tr(lang, 'An toàn · Tập trung', 'Safe · Focused')
-                                  : tr(lang, 'Gây mất tập trung', 'Distractor')}
-                              </span>
-                            </div>
-                          ))}
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span
+                                      className={
+                                        !item.isDistractor
+                                          ? isNeutralSafe
+                                            ? 'text-sky-600 dark:text-sky-400 font-bold'
+                                            : 'text-emerald-600 dark:text-emerald-400 font-bold'
+                                          : item.category === 'cell phone'
+                                            ? 'text-rose-600 dark:text-rose-400 font-bold'
+                                            : 'text-amber-600 dark:text-amber-400 font-bold'
+                                      }
+                                    >
+                                      {!item.isDistractor ? (isNeutralSafe ? '🏠' : '✓') : '⚠'}
+                                    </span>
+                                    <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                      {item.labelVi}
+                                    </span>
+                                    <span className="text-slate-400" aria-hidden="true">·</span>
+                                    <span className="text-slate-500 dark:text-slate-400">
+                                      {Math.round(item.confidence * 100)}%
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 font-semibold ${
+                                      !item.isDistractor
+                                        ? isNeutralSafe
+                                          ? 'text-sky-600 dark:text-sky-400'
+                                          : 'text-emerald-600 dark:text-emerald-400'
+                                        : item.category === 'cell phone'
+                                          ? 'text-rose-600 dark:text-rose-400'
+                                          : 'text-amber-600 dark:text-amber-400'
+                                    }`}
+                                  >
+                                    {!item.isDistractor
+                                      ? item.objectRole === 'decor'
+                                        ? tr(lang, 'Đồ trang trí · An toàn', 'Decor · Safe')
+                                        : item.objectRole === 'household'
+                                          ? tr(lang, 'Đồ gia dụng · An toàn', 'Household · Safe')
+                                          : item.usageStatus === 'unused_background'
+                                            ? tr(lang, 'Vật nền · Chưa dùng', 'Idle Background')
+                                            : tr(lang, 'Học tập · Tập trung', 'Study · Focused')
+                                      : tr(lang, 'Gây mất tập trung', 'Distractor')}
+                                  </span>
+                                </div>
+                                {item.usageVerdictVi && (
+                                  <div className="text-[10.5px] font-sans text-slate-500 dark:text-slate-400 pl-4">
+                                    {item.usageVerdictVi}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>

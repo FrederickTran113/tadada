@@ -2,14 +2,303 @@ import type {
   AiAnalysisReport,
   AiTimelinePoint,
   AlertRecord,
+  BotChatMessage,
   BotDetectedItem,
+  ClassContextId,
   DetectedObjectRecord,
   MeasurementSession,
+  ObjectContextEvaluationResult,
+  ObjectEvaluationSource,
+  ObjectInteractionContext,
+  ObjectPrimaryGroup,
+  ObjectRole,
+  ObjectUsageStatus,
   StorageSnapshot,
   StudentProfile,
 } from '../types';
 import { ALERT_LABELS, CONTEXT_LABELS, type Lang } from './i18n';
-import { getDistractorGroupVi } from './objectLabels';
+import {
+  buildObjectClassifierPromptGuide,
+  getDistractorGroupVi,
+  getObjectRole,
+  getPrimaryGroupLabelVi,
+  getPrimaryObjectCategoryGroup,
+  normalizeObjectCategory,
+  translateObjectLabelVi,
+} from './objectLabels';
+
+export interface ObjectContextSignals {
+  category: string;
+  labelVi?: string;
+  confidence: number;
+  bbox?: { x: number; y: number; width: number; height: number };
+  nearHandPinch?: boolean;
+  nearWrist?: boolean;
+  nearFaceOrMouth?: boolean;
+  gazeDirectedAtObject?: boolean;
+  hasStudyToolsNearby?: boolean;
+  studentHeadDownOrFocused?: boolean;
+  lang?: Lang;
+}
+
+export interface BotObjectEvaluation {
+  category: string;
+  primaryGroup: ObjectPrimaryGroup;
+  objectRole: ObjectRole;
+  usageStatus: ObjectUsageStatus;
+  isBeingUsed: boolean;
+  isDistractor: boolean;
+  usageVerdictVi: string;
+  groupVi: string;
+}
+
+/**
+ * Chatbox AI Background Context Evaluator:
+ * Determines (1) intrinsic role (study / decor / household / ambiguous / distractor),
+ * (2) whether the student is actively using/interacting with it,
+ * (3) how it is being used -> final conclusion on whether it causes distraction.
+ */
+export function evaluateObjectContextWithBot(signals: ObjectContextSignals): BotObjectEvaluation {
+  const lang: Lang = signals.lang || 'vi';
+  const cat = normalizeObjectCategory(signals.category);
+  const role = getObjectRole(cat);
+  const area = signals.bbox ? signals.bbox.width * signals.bbox.height : 0.14;
+  const aspect = signals.bbox ? signals.bbox.width / Math.max(0.01, signals.bbox.height) : 1;
+  const centerY = signals.bbox ? signals.bbox.y + signals.bbox.height * 0.5 : 0.55;
+
+  const isSmallBackgroundEdge =
+    Boolean(signals.bbox) &&
+    centerY < 0.44 &&
+    area < 0.18 &&
+    !signals.nearHandPinch &&
+    !signals.nearWrist &&
+    !signals.nearFaceOrMouth &&
+    !signals.gazeDirectedAtObject;
+
+  // 1. Decor items (Chậu cây, Bức tranh, Lọ hoa, Nến trang trí...) -> Safe background decor
+  if (role === 'decor') {
+    return {
+      category: cat,
+      primaryGroup: 'decor',
+      objectRole: 'decor',
+      usageStatus: 'decor_background',
+      isBeingUsed: false,
+      isDistractor: false,
+      usageVerdictVi:
+        lang === 'en'
+          ? 'Decor item (Background ambiance — safe, not a distractor)'
+          : 'Đồ trang trí nền · Không sử dụng (An toàn · Không gây mất tập trung)',
+      groupVi: getDistractorGroupVi(cat, lang),
+    };
+  }
+
+  // 2. Household items (Đèn bàn, Ghế, Đồng hồ treo tường, Bình nước, Cốc nước, Quạt, TV...)
+  if (role === 'household') {
+    if (cat === 'tv' && signals.gazeDirectedAtObject && !signals.hasStudyToolsNearby) {
+      return {
+        category: cat,
+        primaryGroup: 'distractor',
+        objectRole: 'household',
+        usageStatus: 'active_distractor',
+        isBeingUsed: true,
+        isDistractor: true,
+        usageVerdictVi:
+          lang === 'en'
+            ? 'Household TV · Student gazing without study tools (Distractor)'
+            : 'Đồ gia dụng (TV) · Đang nhìn màn hình giải trí (Gây mất tập trung)',
+        groupVi: lang === 'en' ? 'Household TV (Distracting)' : 'Đồ gia dụng đang xem giải trí',
+      };
+    }
+
+    const isDrinking = Boolean(
+      (cat === 'bottle' || cat === 'cup') && (signals.nearHandPinch || signals.nearFaceOrMouth)
+    );
+    return {
+      category: cat,
+      primaryGroup: 'decor',
+      objectRole: 'household',
+      usageStatus: 'household_background',
+      isBeingUsed: isDrinking,
+      isDistractor: false,
+      usageVerdictVi: isDrinking
+        ? lang === 'en'
+          ? 'Household item · Drinking water briefly (Safe)'
+          : 'Đồ gia dụng · Cầm uống nước bình thường (An toàn)'
+        : lang === 'en'
+          ? 'Household item · Room utility (Safe, non-distractor)'
+          : 'Đồ gia dụng · Đặt cố định trong phòng (An toàn · Không gây mất tập trung)',
+      groupVi: getDistractorGroupVi(cat, lang),
+    };
+  }
+
+  // 3. Explicit Study Tools (Bút, Sách, Vở, Thước, Máy tính, USB, Chuột, Ba lô, Kéo, Dập ghim...)
+  if (role === 'study') {
+    const activeStudy = Boolean(
+      signals.nearHandPinch || signals.studentHeadDownOrFocused || signals.gazeDirectedAtObject
+    );
+    return {
+      category: cat,
+      primaryGroup: 'study_tool',
+      objectRole: 'study',
+      usageStatus: activeStudy ? 'active_study' : 'passive_study',
+      isBeingUsed: activeStudy,
+      isDistractor: false,
+      usageVerdictVi: activeStudy
+        ? lang === 'en'
+          ? 'Study tool · Actively used for learning (Focused)'
+          : 'Vật dụng học tập · Học sinh đang cầm/dùng để học (Tập trung)'
+        : lang === 'en'
+          ? 'Study tool · Ready on study desk (Safe · Focused)'
+          : 'Vật dụng học tập · Đặt sẵn trên bàn học (An toàn · Tập trung)',
+      groupVi: getDistractorGroupVi(cat, lang),
+    };
+  }
+
+  // 4. Dual-purpose devices: Laptop & Máy tính bảng (Study vs Entertainment)
+  if (role === 'ambiguous') {
+    const handheldLandscapeGaming =
+      cat === 'tablet' && signals.nearHandPinch && aspect >= 1.28 && !signals.hasStudyToolsNearby;
+    const casualFaceViewing =
+      signals.nearFaceOrMouth && !signals.hasStudyToolsNearby && !signals.studentHeadDownOrFocused;
+    const isEntertainmentUse = handheldLandscapeGaming || casualFaceViewing;
+
+    if (isEntertainmentUse) {
+      return {
+        category: cat,
+        primaryGroup: 'distractor',
+        objectRole: 'ambiguous',
+        usageStatus: 'active_distractor',
+        isBeingUsed: true,
+        isDistractor: true,
+        usageVerdictVi:
+          lang === 'en'
+            ? 'Dual-use tech · Handheld entertainment posture without study tools (Distractor)'
+            : 'Thiết bị đa năng · Cầm ngang/xem giải trí, không kèm vở bút (Gây mất tập trung)',
+        groupVi:
+          lang === 'en'
+            ? 'Personal Entertainment Tech (Distractor)'
+            : 'Thiết bị dùng để giải trí (Gây mất tập trung)',
+      };
+    }
+
+    const activeStudy = Boolean(
+      signals.nearHandPinch || signals.gazeDirectedAtObject || signals.studentHeadDownOrFocused || signals.hasStudyToolsNearby
+    );
+    return {
+      category: cat,
+      primaryGroup: 'study_tool',
+      objectRole: 'ambiguous',
+      usageStatus: activeStudy ? 'active_study' : 'passive_study',
+      isBeingUsed: activeStudy,
+      isDistractor: false,
+      usageVerdictVi: signals.hasStudyToolsNearby
+        ? lang === 'en'
+          ? 'Laptop / Tablet · Used alongside notebooks/pens (Study tool · Safe)'
+          : 'Laptop / Tablet · Đang dùng kèm sách vở/bút (Vật dụng học tập · Tập trung)'
+        : lang === 'en'
+          ? 'Laptop / Tablet · Steady study posture (Safe · Focused)'
+          : 'Laptop / Tablet · Đặt/sử dụng tư thế học tập nghiêm túc (An toàn)',
+      groupVi:
+        lang === 'en'
+          ? 'Study Tech Device (Safe · Focused)'
+          : 'Thiết bị học tập (An toàn · Tập trung)',
+    };
+  }
+
+  // 5. Explicit Distractors (Phone, Earbuds, Headphones, Smartwatch, Toys, Snacks, Comics, Mirror...)
+  const isWearable = cat === 'wireless earbuds' || cat === 'headphones' || cat === 'smartwatch' || cat === 'watch';
+  const isToyOrPlush = [
+    'teddy bear',
+    'teddy',
+    'toy car',
+    'toy figure',
+    'rubik cube',
+    'fidget spinner',
+    'pop it',
+    'playing cards',
+    'slime',
+    'puzzle toy',
+  ].includes(cat);
+
+  // Smartwatch worn passively on wrist while hands & eyes are NOT checking it -> Safe
+  if ((cat === 'smartwatch' || cat === 'watch') && signals.nearWrist && !signals.gazeDirectedAtObject && !signals.nearHandPinch) {
+    return {
+      category: cat,
+      primaryGroup: 'distractor',
+      objectRole: 'distractor',
+      usageStatus: 'unused_background',
+      isBeingUsed: false,
+      isDistractor: false,
+      usageVerdictVi:
+        lang === 'en'
+          ? 'Smartwatch · Worn passively on wrist without looking/tapping (Safe)'
+          : 'Đồng hồ thông minh · Đeo trên tay, không nhìn hay thao tác (Không mất tập trung)',
+      groupVi: getDistractorGroupVi(cat, lang),
+    };
+  }
+
+  // Toy/plushie/unused item resting quietly on far background shelf (not held, not gazed at)
+  if (isSmallBackgroundEdge && cat !== 'cell phone' && cat !== 'game console') {
+    return {
+      category: cat,
+      primaryGroup: isToyOrPlush ? 'decor' : 'distractor',
+      objectRole: isToyOrPlush ? 'decor' : 'distractor',
+      usageStatus: 'unused_background',
+      isBeingUsed: false,
+      isDistractor: false,
+      usageVerdictVi:
+        lang === 'en'
+          ? 'Background shelf item · Untouched and outside active study gaze (Safe)'
+          : 'Vật đặt phía sau nền · Học sinh không cầm/không nhìn (Không tính mất tập trung)',
+      groupVi: getDistractorGroupVi(cat, lang),
+    };
+  }
+
+  const isDirectlyUsed = Boolean(
+    signals.nearHandPinch ||
+      signals.nearFaceOrMouth ||
+      signals.gazeDirectedAtObject ||
+      (isWearable && signals.nearWrist && signals.gazeDirectedAtObject)
+  );
+
+  let usageVerdictVi: string;
+  if (signals.nearHandPinch) {
+    usageVerdictVi =
+      lang === 'en'
+        ? 'Actively holding/using in hand (Distractor)'
+        : 'Đang cầm trực tiếp trên tay sử dụng → Gây mất tập trung';
+  } else if (signals.nearFaceOrMouth) {
+    usageVerdictVi =
+      cat === 'wireless earbuds' || cat === 'headphones'
+        ? lang === 'en'
+          ? 'Wearing headphones/earbuds during lesson (Distractor)'
+          : 'Đang đeo tai nghe khi học → Gây mất tập trung'
+        : lang === 'en'
+          ? 'Holding near face/mouth (Distractor)'
+          : 'Đang đưa lên gần mặt/miệng → Gây mất tập trung';
+  } else if (signals.gazeDirectedAtObject) {
+    usageVerdictVi =
+      lang === 'en'
+        ? 'Eyes/head looking at distractor object (Distractor)'
+        : 'Đang nhìn chú ý vào vật dụng giải trí → Gây mất tập trung';
+  } else {
+    usageVerdictVi =
+      lang === 'en'
+        ? 'Placed within reach on study desk (Distractor >=2s rule)'
+        : 'Đặt ngay trong tầm với trên bàn học → Vật gây mất tập trung';
+  }
+
+  return {
+    category: cat,
+    primaryGroup: 'distractor',
+    objectRole: 'distractor',
+    usageStatus: 'active_distractor',
+    isBeingUsed: isDirectlyUsed,
+    isDistractor: true,
+    usageVerdictVi,
+    groupVi: getDistractorGroupVi(cat, lang),
+  };
+}
 
 const AUTO_EVAL_NOTE_PREFIX_VI = '[Bot tự đánh giá] ';
 const AUTO_EVAL_NOTE_PREFIX_EN = '[Bot Auto-Eval] ';
@@ -354,7 +643,7 @@ export function evaluateStudentForStorage(params: {
     extractedTags.push(lang === 'en' ? 'Gaze Drift' : 'Dễ quay đầu / lệch nhìn');
   }
   if (topType === 'HEAD_DOWN') {
-    extractedTags.push(lang === 'en' ? 'Head Bowed >10s' : 'Hay cúi đầu (>10s)');
+    extractedTags.push(lang === 'en' ? 'Head Bowed >3m' : 'Cúi đầu >3 phút');
   }
   if (avgDist < 42) extractedTags.push(lang === 'en' ? 'Sits Close' : 'Ngồi hơi sát màn hình');
   if (hasDistractorObjects) {
@@ -387,8 +676,8 @@ export function evaluateStudentForStorage(params: {
   if (topType === 'YAWN' || avgMar > 0.26) {
     recommendations.push(
       lang === 'en'
-        ? 'Increase room ventilation or stand up briefly between tasks to reduce yawning episodes (>=0.5s).'
-        : 'Tăng thông thoáng hoặc đứng dậy vận động nhẹ giữa buổi để giảm tần suất ngáp (>=0.5 giây).'
+        ? 'Increase room ventilation or stand up briefly between tasks to reduce sustained yawning (>=7s).'
+        : 'Tăng thông thoáng hoặc đứng dậy vận động nhẹ giữa buổi để giảm tình trạng ngáp kéo dài (>=7 giây).'
     );
   }
   if (topType === 'LOOK_AWAY' || topType === 'VISUAL_DRIFT') {
@@ -401,8 +690,8 @@ export function evaluateStudentForStorage(params: {
   if (topType === 'HEAD_DOWN') {
     recommendations.push(
       lang === 'en'
-        ? 'Raise your book or screen angle slightly to avoid bowing your head continuously for > 10 seconds.'
-        : 'Nâng nhẹ tầm sách/màn hình và giữ thẳng cổ để tránh cúi đầu liên tục quá 10 giây.'
+        ? 'During lecture/Q&A, keep head bowed under 3 minutes; continuous bowing >3m triggers distraction.'
+        : 'Khi nghe giảng hoặc hỏi đáp, tránh cúi gầm mặt chép bài liên tục quá 3 phút để không bị ghi nhận mất tập trung.'
     );
   }
   if (avgDist < 42) {
@@ -616,35 +905,59 @@ export function processBackgroundBotCommand(params: {
     q.includes('nhận diện') ||
     q.includes('nhan dien') ||
     q.includes('đồ dùng') ||
+    q.includes('trang trí') ||
+    q.includes('gia dụng') ||
+    q.includes('chậu cây') ||
+    q.includes('bức tranh') ||
     q.includes('điện thoại') ||
+    q.includes('vật nhỏ') ||
+    q.includes('sử dụng') ||
     q.includes('yolo') ||
     q.includes('object');
 
   if (wantsObjects) {
     const inFrame = storage.objects.filter((o) => o.currentlyInFrame);
     const distractors = storage.objects.filter((o) => o.isDistractor && o.detectionCount > 0);
-    const studyItems = storage.objects.filter((o) => !o.isDistractor && o.detectionCount > 0);
+    const safeItems = storage.objects.filter((o) => !o.isDistractor && o.detectionCount > 0);
+    const studyItems = safeItems.filter((o) => getObjectRole(o.category) === 'study' || getObjectRole(o.category) === 'ambiguous');
+    const decorAndHousehold = safeItems.filter((o) => {
+      const r = getObjectRole(o.category);
+      return r === 'decor' || r === 'household';
+    });
+
     if (storage.objects.length === 0) {
       return {
         replyText:
           lang === 'en'
-            ? 'No objects logged in Storage yet. Click "Identify Objects (Image)" below to upload any photo from your computer — I distinguish books, laptops, cups, remotes, toys, beauty tools, phones, etc. — or start Camera for live tracking.'
-            : 'Chưa có đồ vật nào trong Storage. Bạn có thể bấm nút "Nhận diện đồ vật (Ảnh)" ngay bên dưới để tải ảnh từ máy tính lên cho tôi phân biệt rõ từng món (sách, laptop, cốc, điều khiển, đồ chơi, làm đẹp, điện thoại...) hoặc mở Camera đo trực tiếp.',
+            ? 'No objects logged in Storage yet. Upload a photo via "Identify Objects (Image)" or start the Camera — I distinguish 35+ study tools, 30 distractors, decor items (potted plants, paintings), household items, small desk tools (USB, eraser, sharpener), and judge whether & how the student uses each item.'
+            : 'Chưa có đồ vật nào trong Storage. Hãy bấm "Nhận diện đồ vật (Ảnh)" hoặc mở Camera — Chatbox AI phân biệt rõ: Dụng cụ học tập (bút, thước, vở, USB, gọt bút chì...), Đồ trang trí (chậu cây, bức tranh...), Đồ gia dụng (đèn bàn, ghế, cốc...) và đánh giá xem học sinh có đang dùng vật gây xao nhãng hay không.',
       };
     }
+
     const distractorList = distractors
+      .slice(0, 10)
+      .map(
+        (o) =>
+          `${o.labelVi || translateObjectLabelVi(o.category)} [${getDistractorGroupVi(o.category, lang)}] (${o.currentlyInFrame ? (lang === 'en' ? 'in frame' : 'đang trong khung') : `${o.detectionCount}x`})`
+      )
+      .join(', ');
+    const studyList = studyItems
+      .slice(0, 10)
+      .map((o) => `${o.labelVi || translateObjectLabelVi(o.category)} (${o.detectionCount}x)`)
+      .join(', ');
+    const decorList = decorAndHousehold
       .slice(0, 8)
       .map(
         (o) =>
-          `${o.labelVi} [${getDistractorGroupVi(o.category, lang)}] (${o.currentlyInFrame ? (lang === 'en' ? 'in frame' : 'đang trong khung') : `${o.detectionCount}x`})`
+          `${o.labelVi || translateObjectLabelVi(o.category)} [${getObjectRole(o.category) === 'decor' ? (lang === 'en' ? 'Decor' : 'Trang trí') : lang === 'en' ? 'Household' : 'Gia dụng'}]`
       )
       .join(', ');
-    const studyList = studyItems.slice(0, 8).map((o) => `${o.labelVi} (${o.detectionCount}x)`).join(', ');
+
     return {
       replyText:
         lang === 'en'
-          ? `Distinct Object Recognition Summary (${inFrame.length} active):\n• Distractors (>=2s penalty): ${distractorList || 'None'}.\n• Safe · Focused study items: ${studyList || 'None'}.\nTip: Use "Identify Objects (Image)" below to test any photo directly.`
-          : `Phân loại đồ vật đã nhận diện (${inFrame.length} đang trong khung):\n• Vật gây mất tập trung (>=2s): ${distractorList || 'Chưa có'}.\n• Đồ dùng học tập an toàn (tính tập trung): ${studyList || 'Chưa có'}.\nMẹo: Bấm "Nhận diện đồ vật (Ảnh)" ngay bên dưới để tải ảnh đồ vật lên phân biệt trực tiếp.`,
+          ? `Bot Contextual Object Evaluation (${inFrame.length} active):\n• Study tools (Safe · Focused): ${studyList || 'None'}.\n• Decor & Household (Safe, no false penalty): ${decorList || 'None'}.\n• Distractors in use / desk zone (>=2s rule): ${distractorList || 'None'}.\nTip: Upload/paste any photo below for per-item usage reasoning.`
+          : `Đánh giá ngữ cảnh đồ vật (${inFrame.length} vật đang hiện diện):\n• Dụng cụ học tập (An toàn · Tập trung): ${studyList || 'Chưa có'}.\n• Đồ trang trí & Đồ gia dụng (An toàn · Không đánh giá nhầm): ${decorList || 'Chưa có'}.\n• Vật gây mất tập trung (>=2s): ${distractorList || 'Chưa có'}.\nMẹo: Dán hoặc tải ảnh bất kỳ bên dưới để Chatbox tự phân tích từng vật nhỏ, đồ trang trí và cách học sinh sử dụng.`,
     };
   }
 
@@ -711,25 +1024,254 @@ export function formatRecognizedObjectsReply(items: BotDetectedItem[], lang: Lan
       : 'Chưa nhận diện rõ đồ vật nào trong ảnh này. Hãy thử chụp gần hơn, đủ sáng và tách riêng đồ vật khỏi nền tối.';
   }
 
-  const studyCount = items.filter((i) => !i.isDistractor).length;
+  const studyCount = items.filter((i) => !i.isDistractor && (i.objectRole === 'study' || i.objectRole === 'ambiguous' || !i.objectRole)).length;
+  const decorHouseholdCount = items.filter(
+    (i) => !i.isDistractor && (i.objectRole === 'decor' || i.objectRole === 'household')
+  ).length;
+  const unusedBgCount = items.filter((i) => !i.isDistractor && i.usageStatus === 'unused_background').length;
   const distractorCount = items.filter((i) => i.isDistractor).length;
+
   const lines = items.map((item, idx) => {
     const pct = Math.round(item.confidence * 100);
-    const verdict = item.isDistractor
-      ? lang === 'en'
-        ? 'Distractor (>=2s penalty)'
-        : 'Gây mất tập trung (tính >=2s)'
-      : lang === 'en'
-        ? 'Study item (Safe · Focused)'
-        : 'Đồ dùng học tập (An toàn · Tập trung)';
+    const verdict =
+      item.usageVerdictVi ||
+      (item.isDistractor
+        ? lang === 'en'
+          ? 'Distractor (>=2s penalty)'
+          : 'Gây mất tập trung (tính >=2s)'
+        : lang === 'en'
+          ? 'Safe · Non-distractor'
+          : 'An toàn · Không gây mất tập trung');
     return `${idx + 1}. ${item.labelVi} (${item.category}) — ${pct}% · ${item.groupVi} → ${verdict}`;
   });
 
   const header =
     lang === 'en'
-      ? `Identified ${items.length} distinct object(s) (${studyCount} study item(s), ${distractorCount} distractor(s)):`
-      : `Đã phân biệt ${items.length} đồ vật khác nhau (${studyCount} đồ dùng học tập, ${distractorCount} vật gây mất tập trung):`;
+      ? `Bot Contextual Evaluation of ${items.length} object(s) (${studyCount} study, ${decorHouseholdCount + unusedBgCount} safe decor/household/unused, ${distractorCount} active distractor):`
+      : `Chatbox AI đã phân tích ${items.length} đồ vật (${studyCount} dụng cụ học tập, ${decorHouseholdCount} đồ trang trí/gia dụng an toàn${unusedBgCount > 0 ? `, ${unusedBgCount} vật nền chưa dùng` : ''}, ${distractorCount} vật gây mất tập trung):`;
 
   return `${header}\n${lines.join('\n')}`;
 }
+
+export function buildInteractionSignature(
+  context: Pick<
+    ObjectInteractionContext,
+    | 'primaryGroup'
+    | 'subRole'
+    | 'isBeingUsed'
+    | 'gazeDirectedAtObject'
+    | 'nearHandPinch'
+    | 'hasStudyToolsNearby'
+  >
+): string {
+  return [
+    context.primaryGroup,
+    context.subRole,
+    context.isBeingUsed ? 1 : 0,
+    context.gazeDirectedAtObject ? 1 : 0,
+    context.nearHandPinch ? 1 : 0,
+    context.hasStudyToolsNearby ? 1 : 0,
+  ].join('|');
+}
+
+const CONTEXT_SENSITIVE_CATEGORIES = new Set([
+  'laptop',
+  'tablet',
+  'tv',
+  'smartwatch',
+  'watch',
+  'teddy bear',
+  'teddy',
+  'potted plant',
+  'painting',
+  'vase',
+  'cup',
+  'bottle',
+  'book',
+  'comic book',
+  'magazine',
+  'cell phone',
+]);
+
+export function shouldTriggerGeminiObjectPrompt(params: {
+  category: string;
+  existing: DetectedObjectRecord | null;
+  context: ObjectInteractionContext;
+  lastPromptedAtMs: number;
+  lastPromptSig?: string;
+  nowMs: number;
+}): boolean {
+  const { category, existing, context, lastPromptedAtMs, lastPromptSig, nowMs } = params;
+  const cooldownMs = 15_000;
+  if (lastPromptedAtMs > 0 && nowMs - lastPromptedAtMs < cooldownMs) {
+    return false;
+  }
+
+  const currentSig = buildInteractionSignature(context);
+  if (!existing) return true;
+  if (lastPromptSig !== undefined && lastPromptSig !== currentSig) return true;
+
+  const norm = normalizeObjectCategory(category);
+  const isContextSensitive =
+    context.subRole === 'ambiguous' || CONTEXT_SENSITIVE_CATEGORIES.has(norm);
+  if (isContextSensitive && existing.evaluatedBy !== 'gemini_prompt') {
+    return true;
+  }
+
+  return false;
+}
+
+export async function callServerObjectPromptEvaluator(params: {
+  category: string;
+  labelVi: string;
+  confidence: number;
+  context: ObjectInteractionContext;
+  lang?: Lang;
+}): Promise<ObjectContextEvaluationResult> {
+  const { category, labelVi, confidence, context, lang = 'vi' } = params;
+  const defaultPrimaryGroup = context.primaryGroup || getPrimaryObjectCategoryGroup(category);
+  const defaultSubRole = context.subRole || getObjectRole(category);
+
+  const response = await fetch('/api/bot/evaluate-object-context', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      category,
+      labelVi,
+      confidence,
+      defaultPrimaryGroup,
+      defaultSubRole,
+      classContext: context.classContext || 'lecture',
+      studentName: context.studentName || 'Học sinh',
+      surfaceSide: context.surfaceSide || 'unknown',
+      lang,
+      promptGuide: buildObjectClassifierPromptGuide(),
+      signals: {
+        nearHandPinch: context.nearHandPinch,
+        nearWrist: context.nearWrist,
+        nearFaceOrMouth: context.nearFaceOrMouth,
+        gazeDirectedAtObject: context.gazeDirectedAtObject,
+        hasStudyToolsNearby: context.hasStudyToolsNearby,
+        studentHeadDownOrFocused: context.studentHeadDownOrFocused,
+      },
+    }),
+  });
+
+  let payload: {
+    ok?: boolean;
+    error?: string;
+    result?: ObjectContextEvaluationResult;
+  } | null = null;
+  try {
+    payload = (await response.json()) as {
+      ok?: boolean;
+      error?: string;
+      result?: ObjectContextEvaluationResult;
+    };
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok || !payload?.ok || !payload.result) {
+    throw new Error(
+      payload?.error || `Server prompt error (${response.status})`
+    );
+  }
+
+  return {
+    ...payload.result,
+    evaluatedBy: 'gemini_prompt',
+  };
+}
+
+export function formatBotObjectContextChatMessage(params: {
+  labelVi: string;
+  category: string;
+  confidence: number;
+  primaryGroup: ObjectPrimaryGroup;
+  subRole: ObjectRole;
+  isDistractor: boolean;
+  isBeingUsed: boolean;
+  reasonVi: string;
+  evaluatedBy: ObjectEvaluationSource;
+  studentName?: string;
+  lang?: Lang;
+}): BotChatMessage {
+  const {
+    labelVi,
+    category,
+    confidence,
+    primaryGroup,
+    subRole,
+    isDistractor,
+    isBeingUsed,
+    reasonVi,
+    evaluatedBy,
+    studentName,
+    lang = 'vi',
+  } = params;
+
+  const groupLabel = getPrimaryGroupLabelVi(primaryGroup, lang);
+  const subRoleTag =
+    subRole === 'decor'
+      ? lang === 'en'
+        ? 'Decor'
+        : 'Đồ trang trí'
+      : subRole === 'household'
+        ? lang === 'en'
+          ? 'Household Utility'
+          : 'Đồ gia dụng an toàn'
+        : subRole === 'ambiguous'
+          ? lang === 'en'
+            ? 'Dual-Use Tech'
+            : 'Thiết bị đa năng'
+          : subRole === 'study'
+            ? lang === 'en'
+              ? 'Study Tool'
+              : 'Dụng cụ học tập'
+            : lang === 'en'
+              ? 'Distractor Item'
+              : 'Nhóm giải trí / xao nhãng';
+
+  const sourceTag =
+    evaluatedBy === 'gemini_prompt'
+      ? 'AI Prompt'
+      : lang === 'en'
+        ? 'Local Context'
+        : 'Bộ lọc ngữ cảnh';
+
+  const usageLine = isBeingUsed
+    ? lang === 'en'
+      ? 'Student interacting/holding'
+      : 'Học sinh đang trực tiếp cầm/tương tác'
+    : lang === 'en'
+      ? 'Not actively handled'
+      : 'Đặt trên bàn / nền, chưa thao tác trực tiếp';
+
+  const conclusionLine = isDistractor
+    ? lang === 'en'
+      ? '⚠ Conclusion: Causes distraction'
+      : '⚠ Kết luận: Có gây mất tập trung'
+    : lang === 'en'
+      ? '✓ Conclusion: Safe / Focused'
+      : '✓ Kết luận: An toàn · Không gây mất tập trung';
+
+  const pct = Math.round(confidence * 100);
+  const text =
+    lang === 'en'
+      ? `[${sourceTag}] ${labelVi} (${category}, ${pct}%)${studentName ? ` · ${studentName}` : ''}\n• Group: ${groupLabel} (${subRoleTag})\n• Interaction: ${usageLine}\n• Reason: ${reasonVi}\n${conclusionLine}`
+      : `[${sourceTag}] ${labelVi} (${category}, ${pct}%)${studentName ? ` · ${studentName}` : ''}\n• Phân loại: ${groupLabel} (${subRoleTag})\n• Tương tác: ${usageLine}\n• Lý do: ${reasonVi}\n${conclusionLine}`;
+
+  return {
+    id: `BOT_OBJ_${Date.now()}_${Math.floor(Math.random() * 9999)}`,
+    role: 'bot',
+    text,
+    timestamp: new Date().toISOString(),
+    savedToStorage: true,
+    primaryGroup,
+    subRole,
+    evaluatedBy,
+  };
+}
+
 

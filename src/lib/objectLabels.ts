@@ -1,178 +1,252 @@
+import type { ObjectPrimaryGroup, ObjectRole } from '../types';
 import type { PhoneSurfaceAnalysis, PhoneSurfaceSide } from './phoneSurfaceAnalyzer';
 
 const COCO_VI_LABELS: Record<string, string> = {
   person: 'Người',
-  'cell phone': 'Điện thoại',
-  laptop: 'Laptop / Máy tính',
-  keyboard: 'Bàn phím',
+  // Study items (Dụng cụ học tập)
+  pen: 'Bút bi',
+  pencil: 'Bút chì',
+  'marker pen': 'Bút lông',
+  eraser: 'Cục tẩy',
+  'pencil sharpener': 'Đồ gọt bút chì',
+  'colored pencil': 'Bút màu',
+  highlighter: 'Bút nhớ dòng',
+  'correction pen': 'Bút xóa',
+  ruler: 'Thước kẻ',
+  book: 'Sách giáo khoa',
+  notebook: 'Vở ghi',
+  paper: 'Giấy trắng',
+  dictionary: 'Từ điển',
+  workbook: 'Sách bài tập',
+  flashcard: 'Thẻ học tập',
+  compass: 'Compa',
+  protractor: 'Thước đo góc',
+  'set square': 'Ê ke',
+  'geometry set': 'Bộ thước hình học',
+  computer: 'Máy tính',
+  'stencil ruler': 'Thước vẽ hình',
+  scissors: 'Kéo',
+  glue: 'Keo dán',
+  tape: 'Băng dính',
+  stapler: 'Dập ghim',
+  paperclip: 'Kẹp giấy',
+  'pencil case': 'Hộp bút',
+  backpack: 'Ba lô',
+  'stationery set': 'Bộ dụng cụ học tập',
+  'modeling clay': 'Đất nặn',
+  laptop: 'Laptop',
+  tablet: 'Máy tính bảng',
+  calculator: 'Máy tính khoa học',
+  'usb drive': 'USB',
   mouse: 'Chuột máy tính',
-  monitor: 'Màn hình học tập',
-  book: 'Sách / Vở',
-  notebook: 'Sổ tay / Vở viết',
-  binder: 'Kẹp tài liệu / Vở',
-  paper: 'Giấy / Tài liệu học tập',
-  backpack: 'Ba lô / Cặp sách',
-  handbag: 'Túi xách / Làm đẹp',
-  bottle: 'Chai / Bình nước',
-  cup: 'Cốc / Ly',
-  bowl: 'Bát / Tô',
+  keyboard: 'Bàn phím',
+  monitor: 'Màn hình máy tính',
+  binder: 'Bìa kẹp tài liệu',
+  paintbrush: 'Cọ vẽ',
+  magnifying_glass: 'Kính lúp',
+  glasses: 'Kính mắt',
+
+  // Decor items (Đồ trang trí - An toàn nền)
+  'potted plant': 'Chậu cây',
+  painting: 'Bức tranh',
+  vase: 'Lọ hoa',
+  candle: 'Nến trang trí',
+  'figurine decor': 'Đồ trang trí',
+
+  // Household items (Đồ gia dụng - An toàn nền / xét ngữ cảnh)
   chair: 'Ghế ngồi',
   couch: 'Ghế sofa',
   bed: 'Giường',
   'dining table': 'Bàn học / Bàn',
-  'table lamp': 'Đèn bàn học',
-  tv: 'Màn hình TV',
-  remote: 'Điều khiển từ xa',
-  clock: 'Đồng hồ',
-  hourglass: 'Đồng hồ cát / Hẹn giờ',
-  scissors: 'Kéo thủ công',
-  glasses: 'Kính mắt',
-  pen: 'Bút viết',
-  pencil: 'Bút chì',
-  highlighter: 'Bút đánh dấu',
-  'pencil case': 'Hộp bút',
-  'pencil sharpener': 'Gọt bút chì',
-  ruler: 'Thước kẻ',
-  eraser: 'Tẩy / Gôm',
-  paintbrush: 'Bút vẽ / Cọ vẽ',
-  calculator: 'Máy tính cầm tay',
-  compass: 'Compa / La bàn',
-  magnifying_glass: 'Kính lúp',
-  apple: 'Quả táo / Đồ ăn',
-  banana: 'Chuối / Đồ ăn',
-  orange: 'Cam / Đồ ăn',
-  sandwich: 'Bánh mì / Đồ ăn',
-  'hot dog': 'Xúc xích / Đồ ăn',
-  pizza: 'Bánh Pizza / Đồ ăn',
-  donut: 'Bánh Donut / Đồ ăn',
-  cake: 'Bánh ngọt',
-  fork: 'Nĩa / Đồ ăn',
-  spoon: 'Thìa / Đồ ăn',
-  knife: 'Dao / Đồ ăn',
-  'wine glass': 'Ly rượu / Đồ uống',
-  broccoli: 'Rau / Đồ ăn',
-  carrot: 'Cà rốt / Đồ ăn',
-  cat: 'Mèo / Thú cưng',
-  dog: 'Chó / Thú cưng',
-  bird: 'Chim / Thú cưng',
-  teddy: 'Thú bông / Đồ chơi',
-  'teddy bear': 'Gấu bông / Đồ chơi',
-  'sports ball': 'Bóng thể thao / Đồ chơi',
-  frisbee: 'Đĩa bay / Đồ chơi',
-  kite: 'Diều / Đồ chơi',
-  'baseball bat': 'Gậy thể thao / Đồ chơi',
-  'baseball glove': 'Găng thể thao / Đồ chơi',
-  skateboard: 'Ván trượt / Giải trí',
-  surfboard: 'Ván lướt / Giải trí',
-  'tennis racket': 'Vợt thể thao / Giải trí',
-  skis: 'Ván trượt / Giải trí',
-  snowboard: 'Ván trượt / Giải trí',
-  bicycle: 'Xe đạp',
-  motorcycle: 'Xe máy',
-  'hair drier': 'Máy sấy tóc / Làm đẹp',
-  toothbrush: 'Bàn chải / Đồ cá nhân',
+  'table lamp': 'Đèn bàn',
+  clock: 'Đồng hồ treo tường',
+  'wall clock': 'Đồng hồ treo tường',
+  hourglass: 'Đồng hồ cát',
+  bottle: 'Bình nước',
+  cup: 'Cốc / Ly nước',
+  bowl: 'Bát / Tô',
+  fan: 'Quạt bàn',
+  pillow: 'Gối tựa',
+  router: 'Bộ phát Wi-Fi',
   umbrella: 'Ô / Dù',
-  tie: 'Cà vạt / Phụ kiện',
-  suitcase: 'Vali',
-  vase: 'Lọ hoa',
-  'potted plant': 'Chậu cây',
-  headphones: 'Tai nghe giải trí',
-  camera: 'Máy ảnh',
-  watch: 'Đồng hồ đeo tay',
-  wallet: 'Ví cầm tay',
-  joystick: 'Tay cầm chơi game',
-  microphone: 'Micro',
-  speaker: 'Loa',
-  hat: 'Mũ / Nón',
-  shoe: 'Giày / Dép',
-  sunglasses: 'Kính râm',
-  car: 'Ô tô',
-  truck: 'Xe tải',
-  bus: 'Xe buýt',
-  bench: 'Ghế dài',
+  tv: 'Màn hình TV',
   microwave: 'Lò vi sóng',
   toaster: 'Máy nướng bánh',
   refrigerator: 'Tủ lạnh',
   sink: 'Bồn rửa',
   toilet: 'Thiết bị vệ sinh',
-  'traffic light': 'Đèn tín hiệu',
-  'fire hydrant': 'Trụ cứu hỏa',
-  'stop sign': 'Biển báo',
+
+  // Distractor items (Vật dụng dễ gây mất tập trung)
+  'cell phone': 'Điện thoại',
+  'game console': 'Máy chơi game',
+  joystick: 'Máy chơi game',
+  'wireless earbuds': 'Tai nghe không dây',
+  headphones: 'Tai nghe chụp tai',
+  smartwatch: 'Đồng hồ thông minh',
+  watch: 'Đồng hồ thông minh',
+  'music player': 'Máy nghe nhạc',
+  'rubik cube': 'Khối Rubik',
+  'toy car': 'Xe đồ chơi',
+  'toy figure': 'Mô hình đồ chơi',
+  'fidget spinner': 'Con quay Fidget',
+  'pop it': 'Đồ chơi Pop It',
+  'playing cards': 'Bộ bài',
+  teddy: 'Thú nhồi bông',
+  'teddy bear': 'Thú nhồi bông',
+  slime: 'Đồ chơi Slime',
+  'puzzle toy': 'Đồ chơi xếp hình',
+  'snack packet': 'Bánh snack',
+  candy: 'Kẹo',
+  chocolate: 'Sô cô la',
+  'soda bottle': 'Nước ngọt',
+  'milk tea': 'Trà sữa',
+  'instant noodles': 'Mì ăn liền',
+  magazine: 'Tạp chí giải trí',
+  'comic book': 'Truyện tranh',
+  novel: 'Tiểu thuyết',
+  'makeup mirror': 'Gương trang điểm',
+  cosmetic: 'Đồ trang điểm',
+  'hand mirror': 'Gương cầm tay',
+
+  // Other everyday COCO objects
+  remote: 'Điều khiển từ xa',
+  camera: 'Máy ảnh',
+  speaker: 'Loa',
+  microphone: 'Micro',
+  wallet: 'Ví cầm tay',
+  handbag: 'Túi xách',
+  suitcase: 'Vali',
+  'hair drier': 'Máy sấy / Làm đẹp',
+  toothbrush: 'Bàn chải cá nhân',
+  'sports ball': 'Bóng thể thao',
+  frisbee: 'Đĩa bay đồ chơi',
+  kite: 'Diều đồ chơi',
+  skateboard: 'Ván trượt',
+  'tennis racket': 'Vợt thể thao',
+  apple: 'Quả táo',
+  banana: 'Chuối',
+  orange: 'Cam',
+  sandwich: 'Bánh mì',
+  'hot dog': 'Xúc xích',
+  pizza: 'Bánh Pizza',
+  donut: 'Bánh Donut',
+  cake: 'Bánh ngọt',
+  cat: 'Mèo',
+  dog: 'Chó',
+  bird: 'Chim',
+  hat: 'Mũ / Nón',
+  shoe: 'Giày / Dép',
+  sunglasses: 'Kính râm',
 };
 
 /**
- * Extra ImageNet-1000 object translations for universal everyday recognition ("nhận diện mọi vật thể").
+ * Extra ImageNet-1000 mappings covering small stationery, decor, household, and distractor items.
  */
 const IMAGENET_EXTRA_VI: Record<string, { category: string; labelVi: string }> = {
+  // Decor & Paintings & Plants
+  flowerpot: { category: 'potted plant', labelVi: 'Chậu cây' },
+  pot: { category: 'potted plant', labelVi: 'Chậu cây' },
+  daisy: { category: 'potted plant', labelVi: 'Chậu cây / Hoa' },
+  vase: { category: 'vase', labelVi: 'Lọ hoa' },
+  'picture frame': { category: 'painting', labelVi: 'Bức tranh' },
+  frame: { category: 'painting', labelVi: 'Bức tranh' },
+  jigsaw: { category: 'puzzle toy', labelVi: 'Đồ chơi xếp hình' },
+  'jigsaw puzzle': { category: 'puzzle toy', labelVi: 'Đồ chơi xếp hình' },
+  candle: { category: 'candle', labelVi: 'Nến trang trí' },
+
+  // Household items
+  'table lamp': { category: 'table lamp', labelVi: 'Đèn bàn' },
+  lampshade: { category: 'table lamp', labelVi: 'Đèn bàn' },
+  'analog clock': { category: 'wall clock', labelVi: 'Đồng hồ treo tường' },
+  'wall clock': { category: 'wall clock', labelVi: 'Đồng hồ treo tường' },
+  hourglass: { category: 'hourglass', labelVi: 'Đồng hồ cát' },
+  'water bottle': { category: 'bottle', labelVi: 'Bình nước' },
+  'water jug': { category: 'bottle', labelVi: 'Bình nước' },
   'coffee mug': { category: 'cup', labelVi: 'Cốc / Ly nước' },
   'measuring cup': { category: 'cup', labelVi: 'Cốc chia vạch' },
-  'water bottle': { category: 'bottle', labelVi: 'Bình nước' },
-  'water jug': { category: 'bottle', labelVi: 'Bình nước lớn' },
-  'pop bottle': { category: 'bottle', labelVi: 'Chai nước ngọt' },
-  'beer bottle': { category: 'bottle', labelVi: 'Chai thủy tinh' },
-  'pill bottle': { category: 'bottle', labelVi: 'Lọ / Hộp nhỏ' },
-  'table lamp': { category: 'table lamp', labelVi: 'Đèn bàn học' },
-  lampshade: { category: 'table lamp', labelVi: 'Chao đèn bàn' },
-  monitor: { category: 'monitor', labelVi: 'Màn hình máy tính' },
-  screen: { category: 'monitor', labelVi: 'Màn hình học tập' },
-  crt_screen: { category: 'monitor', labelVi: 'Màn hình' },
-  'analog clock': { category: 'clock', labelVi: 'Đồng hồ kim' },
-  'wall clock': { category: 'clock', labelVi: 'Đồng hồ treo tường' },
-  'digital clock': { category: 'clock', labelVi: 'Đồng hồ điện tử' },
-  hourglass: { category: 'hourglass', labelVi: 'Đồng hồ cát học tập' },
-  'digital watch': { category: 'watch', labelVi: 'Đồng hồ đeo tay' },
-  stopwatch: { category: 'watch', labelVi: 'Đồng hồ bấm giờ' },
-  joystick: { category: 'joystick', labelVi: 'Tay cầm chơi game' },
-  'reflex camera': { category: 'camera', labelVi: 'Máy ảnh DSLR' },
-  'polaroid camera': { category: 'camera', labelVi: 'Máy ảnh chụp lấy ngay' },
-  'lens cap': { category: 'camera', labelVi: 'Nắp ống kính máy ảnh' },
-  tripod: { category: 'tripod', labelVi: 'Chân máy / Giá đỡ' },
-  microphone: { category: 'microphone', labelVi: 'Micro thu âm' },
-  loudspeaker: { category: 'speaker', labelVi: 'Loa phát nhạc' },
-  radio: { category: 'speaker', labelVi: 'Đài / Loa cầm tay' },
-  'tape player': { category: 'speaker', labelVi: 'Máy nghe nhạc' },
-  'cd player': { category: 'speaker', labelVi: 'Đầu phát nhạc' },
-  modem: { category: 'router', labelVi: 'Bộ phát Wi-Fi / Modem' },
-  'hard disc': { category: 'hard disc', labelVi: 'Ổ cứng di động' },
-  printer: { category: 'printer', labelVi: 'Máy in' },
-  projector: { category: 'projector', labelVi: 'Máy chiếu' },
-  wallet: { category: 'wallet', labelVi: 'Ví cầm tay' },
-  purse: { category: 'handbag', labelVi: 'Túi ví nhỏ' },
-  mailbag: { category: 'backpack', labelVi: 'Túi đeo học tập' },
-  'plastic bag': { category: 'handbag', labelVi: 'Túi ni-lông' },
-  'folding chair': { category: 'chair', labelVi: 'Ghế xếp' },
-  'rocking chair': { category: 'chair', labelVi: 'Ghế tựa' },
+  'folding chair': { category: 'chair', labelVi: 'Ghế ngồi' },
+  'rocking chair': { category: 'chair', labelVi: 'Ghế ngồi' },
   'barber chair': { category: 'chair', labelVi: 'Ghế xoay' },
-  'studio couch': { category: 'couch', labelVi: 'Ghế dài / Sofa' },
-  'running shoe': { category: 'shoe', labelVi: 'Giày thể thao' },
-  sandal: { category: 'shoe', labelVi: 'Dép' },
-  sweatshirt: { category: 'clothing', labelVi: 'Áo nỉ' },
-  cardigan: { category: 'clothing', labelVi: 'Áo khoác len' },
-  jean: { category: 'clothing', labelVi: 'Quần jean' },
-  'cowboy hat': { category: 'hat', labelVi: 'Mũ rộng vành' },
-  mortarboard: { category: 'hat', labelVi: 'Mũ tốt nghiệp' },
-  'hair slide': { category: 'hair clip', labelVi: 'Kẹp tóc / Làm đẹp' },
-  'hair spray': { category: 'cosmetic', labelVi: 'Xịt tóc / Mỹ phẩm' },
-  sunscreen: { category: 'cosmetic', labelVi: 'Kem chống nắng / Mỹ phẩm' },
-  lotion: { category: 'cosmetic', labelVi: 'Kem dưỡng / Mỹ phẩm' },
-  lipstick: { category: 'cosmetic', labelVi: 'Son môi / Làm đẹp' },
-  'face powder': { category: 'cosmetic', labelVi: 'Phấn trang điểm / Làm đẹp' },
-  perfume: { category: 'cosmetic', labelVi: 'Nước hoa / Làm đẹp' },
-  lighter: { category: 'lighter', labelVi: 'Bật lửa / Vật nhỏ' },
-  packet: { category: 'snack packet', labelVi: 'Gói bánh / Đồ ăn vặt' },
-  ice_cream: { category: 'cake', labelVi: 'Kem / Đồ ăn vặt' },
-  candle: { category: 'candle', labelVi: 'Nến' },
+  'studio couch': { category: 'couch', labelVi: 'Ghế sofa' },
+  'electric fan': { category: 'fan', labelVi: 'Quạt bàn' },
+  fan: { category: 'fan', labelVi: 'Quạt bàn' },
   pillow: { category: 'pillow', labelVi: 'Gối tựa' },
-  fan: { category: 'fan', labelVi: 'Quạt mini / Quạt bàn' },
-  acoustic_guitar: { category: 'musical instrument', labelVi: 'Đàn Guitar' },
-  electric_guitar: { category: 'musical instrument', labelVi: 'Đàn Guitar điện' },
-  piano: { category: 'musical instrument', labelVi: 'Đàn Piano' },
-  violin: { category: 'musical instrument', labelVi: 'Đàn Violin' },
+  modem: { category: 'router', labelVi: 'Bộ phát Wi-Fi' },
+
+  // Study tools (including small items)
+  ballpoint: { category: 'pen', labelVi: 'Bút bi' },
+  'ballpoint pen': { category: 'pen', labelVi: 'Bút bi' },
+  ballpen: { category: 'pen', labelVi: 'Bút bi' },
+  'fountain pen': { category: 'pen', labelVi: 'Bút bi / Bút mực' },
+  quill: { category: 'pencil', labelVi: 'Bút chì / Bút viết' },
+  'rubber eraser': { category: 'eraser', labelVi: 'Cục tẩy' },
+  'pencil sharpener': { category: 'pencil sharpener', labelVi: 'Đồ gọt bút chì' },
+  'pencil box': { category: 'pencil case', labelVi: 'Hộp bút' },
+  'pencil case': { category: 'pencil case', labelVi: 'Hộp bút' },
+  rule: { category: 'ruler', labelVi: 'Thước kẻ' },
+  'slide rule': { category: 'ruler', labelVi: 'Thước kẻ' },
+  protractor: { category: 'protractor', labelVi: 'Thước đo góc' },
+  'magnetic compass': { category: 'compass', labelVi: 'Compa' },
+  notebook: { category: 'notebook', labelVi: 'Vở ghi' },
+  binder: { category: 'workbook', labelVi: 'Sách bài tập / Bìa kẹp' },
+  'ring-binder': { category: 'workbook', labelVi: 'Sách bài tập / Bìa kẹp' },
+  'book jacket': { category: 'book', labelVi: 'Sách giáo khoa' },
+  bookcase: { category: 'book', labelVi: 'Sách giáo khoa' },
+  envelope: { category: 'paper', labelVi: 'Giấy trắng' },
+  'crossword puzzle': { category: 'workbook', labelVi: 'Sách bài tập' },
+  abacus: { category: 'calculator', labelVi: 'Máy tính khoa học' },
+  paintbrush: { category: 'colored pencil', labelVi: 'Bút lông / Cọ vẽ' },
+  'desktop computer': { category: 'computer', labelVi: 'Máy tính' },
+  monitor: { category: 'monitor', labelVi: 'Màn hình máy tính' },
+  screen: { category: 'computer', labelVi: 'Máy tính' },
+  'computer keyboard': { category: 'keyboard', labelVi: 'Bàn phím' },
+  'typewriter keyboard': { category: 'keyboard', labelVi: 'Bàn phím' },
+  laptop: { category: 'laptop', labelVi: 'Laptop' },
+  'hard disc': { category: 'usb drive', labelVi: 'USB / Ổ cứng' },
+  'memory stick': { category: 'usb drive', labelVi: 'USB' },
+  mailbag: { category: 'backpack', labelVi: 'Ba lô' },
+  backpack: { category: 'backpack', labelVi: 'Ba lô' },
+  loupe: { category: 'magnifying_glass', labelVi: 'Kính lúp' },
+
+  // Distractor items (exact requested list)
+  'cellular telephone': { category: 'cell phone', labelVi: 'Điện thoại' },
+  'dial telephone': { category: 'cell phone', labelVi: 'Điện thoại' },
+  'pay-phone': { category: 'cell phone', labelVi: 'Điện thoại' },
+  'hand-held computer': { category: 'tablet', labelVi: 'Máy tính bảng' },
+  'handheld computer': { category: 'tablet', labelVi: 'Máy tính bảng' },
+  ipod: { category: 'music player', labelVi: 'Máy nghe nhạc' },
+  'tape player': { category: 'music player', labelVi: 'Máy nghe nhạc' },
+  'cd player': { category: 'music player', labelVi: 'Máy nghe nhạc' },
+  joystick: { category: 'game console', labelVi: 'Máy chơi game' },
+  'digital watch': { category: 'smartwatch', labelVi: 'Đồng hồ thông minh' },
+  stopwatch: { category: 'smartwatch', labelVi: 'Đồng hồ thông minh' },
+  stethoscope: { category: 'headphones', labelVi: 'Tai nghe chụp tai' },
+  'comic book': { category: 'comic book', labelVi: 'Truyện tranh' },
+  packet: { category: 'snack packet', labelVi: 'Bánh snack' },
+  'pop bottle': { category: 'soda bottle', labelVi: 'Nước ngọt' },
+  'beer bottle': { category: 'soda bottle', labelVi: 'Nước ngọt / Chai' },
+  'chocolate sauce': { category: 'chocolate', labelVi: 'Sô cô la' },
+  ice_cream: { category: 'candy', labelVi: 'Kẹo / Kem' },
+  'soup bowl': { category: 'instant noodles', labelVi: 'Mì ăn liền' },
+  'hot pot': { category: 'instant noodles', labelVi: 'Mì ăn liền' },
+  lipstick: { category: 'cosmetic', labelVi: 'Đồ trang điểm' },
+  'face powder': { category: 'makeup mirror', labelVi: 'Gương trang điểm' },
+  perfume: { category: 'cosmetic', labelVi: 'Đồ trang điểm' },
+  lotion: { category: 'cosmetic', labelVi: 'Đồ trang điểm' },
+  'hair spray': { category: 'cosmetic', labelVi: 'Đồ trang điểm' },
+  sunscreen: { category: 'cosmetic', labelVi: 'Đồ trang điểm' },
+  'hair slide': { category: 'cosmetic', labelVi: 'Đồ trang điểm / Kẹp tóc' },
+  'sports car': { category: 'toy car', labelVi: 'Xe đồ chơi' },
+  racer: { category: 'toy car', labelVi: 'Xe đồ chơi' },
+  convertible: { category: 'toy car', labelVi: 'Xe đồ chơi' },
+  minivan: { category: 'toy car', labelVi: 'Xe đồ chơi' },
+  loudspeaker: { category: 'speaker', labelVi: 'Loa' },
+  radio: { category: 'music player', labelVi: 'Máy nghe nhạc' },
+  wallet: { category: 'wallet', labelVi: 'Ví cầm tay' },
+  purse: { category: 'cosmetic', labelVi: 'Túi đồ trang điểm' },
+  lighter: { category: 'fidget spinner', labelVi: 'Vật nhỏ / Đồ chơi cầm tay' },
 };
 
-/**
- * Scene / background ImageNet classes that are NOT discrete physical handheld/desk objects.
- */
 const IMAGENET_BACKGROUND_NOISE = new Set([
   'bookshop',
   'toyshop',
@@ -190,44 +264,152 @@ const IMAGENET_BACKGROUND_NOISE = new Set([
 ]);
 
 /**
- * ALL study tools & classroom items are ALWAYS treated as SAFE and count as actively FOCUSED.
+ * 1. Explicit Study Tools (Dụng cụ học tập -> Luôn an toàn & tập trung)
  */
-export const STUDY_ALLOWED_CATEGORIES = new Set([
+export const STUDY_TOOL_CATEGORIES = new Set([
   'person',
-  'book',
-  'notebook',
-  'binder',
-  'paper',
-  'laptop',
-  'keyboard',
-  'mouse',
-  'monitor',
-  'table lamp',
-  'backpack',
-  'chair',
-  'dining table',
   'pen',
   'pencil',
-  'highlighter',
-  'pencil case',
-  'pencil sharpener',
-  'ruler',
+  'marker pen',
   'eraser',
-  'paintbrush',
-  'calculator',
-  'scissors',
-  'glasses',
-  'clock',
-  'hourglass',
-  'bottle',
-  'cup',
+  'pencil sharpener',
+  'colored pencil',
+  'highlighter',
+  'correction pen',
+  'ruler',
+  'book',
+  'notebook',
+  'paper',
+  'dictionary',
+  'workbook',
+  'flashcard',
   'compass',
+  'protractor',
+  'set square',
+  'geometry set',
+  'computer',
+  'stencil ruler',
+  'scissors',
+  'glue',
+  'tape',
+  'stapler',
+  'paperclip',
+  'pencil case',
+  'backpack',
+  'stationery set',
+  'modeling clay',
+  'calculator',
+  'usb drive',
+  'mouse',
+  'keyboard',
+  'monitor',
+  'binder',
+  'paintbrush',
   'magnifying_glass',
+  'glasses',
 ]);
 
 /**
- * COCO categories frequently confused with a pen/pencil/ruler/eraser OR with front/back smartphone!
+ * 2. Dual-Purpose Tech Devices evaluated by Background Bot context (Laptop, Máy tính bảng)
  */
+export const AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES = new Set(['laptop', 'tablet']);
+
+/**
+ * 3. Background Decor (Đồ trang trí -> KHÔNG phải vật gây mất tập trung)
+ */
+export const DECOR_CATEGORIES = new Set([
+  'potted plant',
+  'painting',
+  'vase',
+  'candle',
+  'figurine decor',
+]);
+
+/**
+ * 4. Background Household Furniture & Utility (Đồ gia dụng -> KHÔNG gây mất tập trung khi không lạm dụng)
+ */
+export const HOUSEHOLD_CATEGORIES = new Set([
+  'chair',
+  'couch',
+  'bed',
+  'dining table',
+  'table lamp',
+  'clock',
+  'wall clock',
+  'hourglass',
+  'bottle',
+  'cup',
+  'bowl',
+  'fan',
+  'pillow',
+  'router',
+  'umbrella',
+  'tv',
+  'microwave',
+  'toaster',
+  'refrigerator',
+  'sink',
+  'toilet',
+]);
+
+/**
+ * 5. Explicit Distractor Items (Vật dụng dễ gây mất tập trung)
+ */
+export const EXPLICIT_DISTRACTOR_CATEGORIES = new Set([
+  'cell phone',
+  'game console',
+  'joystick',
+  'wireless earbuds',
+  'headphones',
+  'smartwatch',
+  'watch',
+  'music player',
+  'rubik cube',
+  'toy car',
+  'toy figure',
+  'fidget spinner',
+  'pop it',
+  'playing cards',
+  'teddy',
+  'teddy bear',
+  'slime',
+  'puzzle toy',
+  'snack packet',
+  'candy',
+  'chocolate',
+  'soda bottle',
+  'milk tea',
+  'instant noodles',
+  'magazine',
+  'comic book',
+  'novel',
+  'makeup mirror',
+  'cosmetic',
+  'hand mirror',
+  'hair drier',
+  'remote',
+  'apple',
+  'banana',
+  'orange',
+  'sandwich',
+  'hot dog',
+  'pizza',
+  'donut',
+  'cake',
+  'sports ball',
+  'frisbee',
+  'kite',
+  'skateboard',
+  'tennis racket',
+]);
+
+export const STUDY_ALLOWED_CATEGORIES = new Set([
+  ...STUDY_TOOL_CATEGORIES,
+  ...AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES,
+  ...DECOR_CATEGORIES,
+  ...HOUSEHOLD_CATEGORIES,
+]);
+
 export const PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES = new Set([
   'toothbrush',
   'remote',
@@ -248,9 +430,16 @@ export const PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES = new Set([
   'tv',
   'clock',
   'mouse',
+  'bottle',
+  'cup',
+  'bowl',
+  'car',
+  'truck',
+  'teddy bear',
+  'potted plant',
+  'vase',
 ]);
 
-// Keep backward-compatible export name as alias
 export const PEN_CONFUSABLE_COCO_CATEGORIES = PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES;
 
 const IMAGENET_TO_STUDY_CATEGORY: Record<string, string> = {
@@ -259,8 +448,8 @@ const IMAGENET_TO_STUDY_CATEGORY: Record<string, string> = {
   ballpen: 'pen',
   biro: 'pen',
   'fountain pen': 'pen',
-  quill: 'pen',
-  'quill pen': 'pen',
+  quill: 'pencil',
+  'quill pen': 'pencil',
   'pencil box': 'pencil case',
   'pencil case': 'pencil case',
   'pencil sharpener': 'pencil sharpener',
@@ -268,42 +457,31 @@ const IMAGENET_TO_STUDY_CATEGORY: Record<string, string> = {
   rule: 'ruler',
   'slide rule': 'ruler',
   ruler: 'ruler',
+  protractor: 'protractor',
+  'magnetic compass': 'compass',
   notebook: 'notebook',
-  binder: 'binder',
-  'ring-binder': 'binder',
+  binder: 'workbook',
+  'ring-binder': 'workbook',
   'book jacket': 'book',
-  'comic book': 'book',
-  'crossword puzzle': 'paper',
+  'crossword puzzle': 'workbook',
   bookcase: 'book',
   envelope: 'paper',
-  paintbrush: 'paintbrush',
+  paintbrush: 'colored pencil',
   abacus: 'calculator',
   laptop: 'laptop',
-  'desktop computer': 'laptop',
+  'desktop computer': 'computer',
   'computer keyboard': 'keyboard',
   'typewriter keyboard': 'keyboard',
   mouse: 'mouse',
   monitor: 'monitor',
-  screen: 'monitor',
-  'table lamp': 'table lamp',
-  lampshade: 'table lamp',
+  screen: 'computer',
+  'hard disc': 'usb drive',
+  'memory stick': 'usb drive',
   backpack: 'backpack',
   mailbag: 'backpack',
-  desk: 'dining table',
-  'folding chair': 'chair',
-  'rocking chair': 'chair',
-  'analog clock': 'clock',
-  'wall clock': 'clock',
-  hourglass: 'hourglass',
-  'water bottle': 'bottle',
-  'water jug': 'bottle',
-  'coffee mug': 'cup',
-  'measuring cup': 'cup',
-  cup: 'cup',
   sunglass: 'glasses',
   sunglasses: 'glasses',
   loupe: 'magnifying_glass',
-  'magnetic compass': 'compass',
 };
 
 const IMAGENET_PEN_AFFINITY_CLUES = new Set([
@@ -319,9 +497,6 @@ const IMAGENET_FRONT_PHONE_CLUES = new Set([
   'cellular telephone',
   'dial telephone',
   'pay-phone',
-  'ipod',
-  'hand-held computer',
-  'handheld computer',
 ]);
 
 const IMAGENET_REAR_PHONE_CLUES = new Set([
@@ -335,93 +510,120 @@ const IMAGENET_REAR_PHONE_CLUES = new Set([
   'holster',
   'switch',
   'cassette',
-  'cd player',
-  'tape player',
   'lighter',
   'digital clock',
   'soap dispenser',
-  'magnetic compass',
 ]);
 
-const IMAGENET_DISTRACTOR_CONFIRMATIONS: Record<string, string> = {
-  'cellular telephone': 'cell phone',
-  'dial telephone': 'cell phone',
-  'pay-phone': 'cell phone',
-  ipod: 'cell phone',
-  'hand-held computer': 'cell phone',
-  'remote control': 'remote',
-  'hair dryer': 'hair drier',
-  joystick: 'joystick',
-  'reflex camera': 'camera',
-  'polaroid camera': 'camera',
-  banana: 'banana',
-  'granny smith': 'apple',
-  pizza: 'pizza',
+export const PRIMARY_GROUP_LABELS: Record<ObjectPrimaryGroup, { vi: string; en: string }> = {
+  study_tool: { vi: 'Vật dụng học tập', en: 'Study Tools' },
+  decor: { vi: 'Đồ trang trí / Gia dụng an toàn', en: 'Safe Decor / Household' },
+  distractor: { vi: 'Vật gây mất tập trung', en: 'Distractors' },
 };
 
-const ENTERTAINMENT_PLAY_CATEGORIES = new Set([
-  'teddy',
-  'teddy bear',
-  'sports ball',
-  'frisbee',
-  'kite',
-  'baseball bat',
-  'baseball glove',
-  'skateboard',
-  'surfboard',
-  'tennis racket',
-  'skis',
-  'snowboard',
-  'tv',
-  'remote',
-  'joystick',
-  'camera',
-  'tripod',
-  'speaker',
-  'musical instrument',
-  'bicycle',
-  'motorcycle',
-  'cat',
-  'dog',
-  'bird',
-]);
+export function getObjectRole(category: string): ObjectRole {
+  const norm = normalizeObjectCategory(category);
+  if (STUDY_TOOL_CATEGORIES.has(norm)) return 'study';
+  if (AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES.has(norm)) return 'ambiguous';
+  if (DECOR_CATEGORIES.has(norm)) return 'decor';
+  if (HOUSEHOLD_CATEGORIES.has(norm)) return 'household';
+  if (EXPLICIT_DISTRACTOR_CATEGORIES.has(norm)) return 'distractor';
+  return 'distractor';
+}
 
-const BEAUTY_PERSONAL_CATEGORIES = new Set([
-  'hair drier',
-  'toothbrush',
-  'handbag',
-  'wallet',
-  'hair clip',
-  'cosmetic',
-  'tie',
-  'umbrella',
-  'suitcase',
-  'watch',
-  'hat',
-  'shoe',
-  'clothing',
-]);
+export function getPrimaryObjectCategoryGroup(category: string): ObjectPrimaryGroup {
+  const role = getObjectRole(category);
+  if (role === 'study' || role === 'ambiguous') return 'study_tool';
+  if (role === 'decor' || role === 'household') return 'decor';
+  return 'distractor';
+}
 
-const DEVICE_DISTRACTION_CATEGORIES = new Set(['cell phone', 'headphones']);
+export function getPrimaryGroupLabelVi(group: ObjectPrimaryGroup, lang: 'vi' | 'en' = 'vi'): string {
+  return PRIMARY_GROUP_LABELS[group]?.[lang] || PRIMARY_GROUP_LABELS.study_tool[lang];
+}
 
-const FOOD_SNACK_CATEGORIES = new Set([
-  'apple',
-  'banana',
-  'orange',
-  'sandwich',
-  'hot dog',
-  'pizza',
-  'donut',
-  'cake',
-  'snack packet',
-  'fork',
-  'spoon',
-  'knife',
-  'bowl',
-  'wine glass',
-  'broccoli',
-  'carrot',
-]);
+export interface ObjectClassificationMetadata {
+  category: string;
+  labelVi: string;
+  primaryGroup: ObjectPrimaryGroup;
+  subRole: ObjectRole;
+  primaryGroupLabelVi: string;
+  subRoleLabelVi: string;
+  isInherentlySafe: boolean;
+  roleDescriptionVi: string;
+}
+
+export function getObjectClassificationMetadata(
+  category: string,
+  lang: 'vi' | 'en' = 'vi'
+): ObjectClassificationMetadata {
+  const norm = normalizeObjectCategory(category);
+  const labelVi = translateObjectLabelVi(norm);
+  const subRole = getObjectRole(norm);
+  const primaryGroup = getPrimaryObjectCategoryGroup(norm);
+  const primaryGroupLabelVi = getPrimaryGroupLabelVi(primaryGroup, lang);
+
+  let subRoleLabelVi: string;
+  let roleDescriptionVi: string;
+
+  if (subRole === 'study') {
+    subRoleLabelVi = lang === 'en' ? 'Core Study Stationery / Tech' : 'Dụng cụ học tập cốt lõi';
+    roleDescriptionVi =
+      lang === 'en'
+        ? 'Dedicated learning supply (pen, book, notebook, ruler, calculator, USB, backpack, etc.). Always safe.'
+        : 'Đồ dùng phục vụ trực tiếp việc học (bút, sách, vở, thước, máy tính khoa học, USB, ba lô...). Luôn an toàn.';
+  } else if (subRole === 'ambiguous') {
+    subRoleLabelVi = lang === 'en' ? 'Dual-Use Tech (Laptop / Tablet)' : 'Thiết bị đa năng (Laptop / Máy tính bảng)';
+    roleDescriptionVi =
+      lang === 'en'
+        ? 'Safe for study when paired with study tools or upright focus; distracting only if held casually for entertainment.'
+        : 'An toàn khi học cùng sách vở/tư thế tập trung; chỉ tính mất tập trung khi cầm giải trí, không kèm học cụ.';
+  } else if (subRole === 'decor') {
+    subRoleLabelVi = lang === 'en' ? 'Room Decor (Plant / Art)' : 'Đồ trang trí (Chậu cây / Bức tranh / Lọ hoa)';
+    roleDescriptionVi =
+      lang === 'en'
+        ? 'Static room decoration such as potted plants, wall paintings, vases, or candles. Never triggers false distraction.'
+        : 'Vật trang trí không gian như chậu cây, bức tranh, lọ hoa, nến. Không bao giờ báo nhầm mất tập trung.';
+  } else if (subRole === 'household') {
+    subRoleLabelVi = lang === 'en' ? 'Safe Household Utility' : 'Đồ gia dụng an toàn';
+    roleDescriptionVi =
+      lang === 'en'
+        ? 'Household utility (lamp, chair, table, water cup/bottle, wall clock, fan, TV). Safe unless student stares at TV for entertainment.'
+        : 'Đồ gia dụng sinh hoạt (đèn bàn, ghế, bàn, bình/cốc nước, đồng hồ, quạt, TV). An toàn trừ khi nhìn TV giải trí.';
+  } else {
+    subRoleLabelVi = lang === 'en' ? 'Entertainment / Non-Study Distractor' : 'Vật dễ gây mất tập trung';
+    roleDescriptionVi =
+      lang === 'en'
+        ? 'Distractor item (phone, earbuds, game console, toys, snacks, comics, makeup mirror). Check active usage or shelf-background state.'
+        : 'Vật giải trí hoặc ăn vặt (điện thoại, tai nghe, đồ chơi, snack, truyện, gương). Cần xét có đang cầm/dùng hay để nền.';
+  }
+
+  return {
+    category: norm,
+    labelVi,
+    primaryGroup,
+    subRole,
+    primaryGroupLabelVi,
+    subRoleLabelVi,
+    isInherentlySafe: primaryGroup !== 'distractor',
+    roleDescriptionVi,
+  };
+}
+
+export function buildObjectClassifierPromptGuide(): string {
+  return [
+    'Phân loại 3 nhóm chính trong FocusChange AI:',
+    '1) study_tool (Vật dụng học tập):',
+    '   - Dụng cụ học tập cốt lõi (subRole=study): Bút bi, Bút chì, Bút lông, Cục tẩy, Đồ gọt bút chì, Bút màu, Bút nhớ dòng, Bút xóa, Thước kẻ, Sách giáo khoa, Vở ghi, Giấy trắng, Từ điển, Sách bài tập, Thẻ học tập, Compa, Thước đo góc, Ê ke, Bộ thước hình học, Máy tính, Thước vẽ hình, Kéo, Keo dán, Băng dính, Dập ghim, Kẹp giấy, Hộp bút, Ba lô, Bộ dụng cụ học tập, Đất nặn, Máy tính khoa học, USB, Chuột máy tính.',
+    '   - Thiết bị đa năng (subRole=ambiguous): Laptop, Máy tính bảng — là study_tool khi học sinh đang học/ghi chép hoặc đặt cạnh sách vở; chỉ chuyển thành distractor nếu cầm ngang/đưa sát mặt để giải trí và không có dụng cụ học tập xung quanh.',
+    '2) decor (Đồ trang trí / Gia dụng an toàn):',
+    '   - Đồ trang trí (subRole=decor): Chậu cây, Bức tranh, Lọ hoa, Nến trang trí — luôn an toàn nền.',
+    '   - Đồ gia dụng an toàn (subRole=household): Đèn bàn, Ghế, Bàn học, Bình/Cốc nước, Đồng hồ treo tường, Quạt, TV — an toàn (trừ khi TV đang bị nhìn chằm chằm giải trí mà không có học cụ).',
+    '3) distractor (Vật gây mất tập trung):',
+    '   - Điện thoại, Máy chơi game, Tai nghe không dây, Tai nghe chụp tai, Đồng hồ thông minh, Máy nghe nhạc, Khối Rubik, Xe đồ chơi, Mô hình đồ chơi, Con quay Fidget, Pop It, Bộ bài, Thú nhồi bông, Slime, Đồ chơi xếp hình, Bánh snack, Kẹo, Sô cô la, Nước ngọt, Trà sữa, Mì ăn liền, Tạp chí giải trí, Truyện tranh, Tiểu thuyết, Gương trang điểm, Đồ trang điểm, Gương cầm tay.',
+    '   - Ngoại lệ thông minh: Đồng hồ thông minh đeo trên cổ tay nhưng học sinh KHÔNG nhìn/không chạm vẫn an toàn (isDistractor=false); đồ chơi/thú nhồi bông đặt yên trên kệ nền phía sau (không cầm, không nhìn) không tính mất tập trung (primaryGroup=decor, isDistractor=false).',
+  ].join('\n');
+}
 
 export function normalizeObjectCategory(raw: string): string {
   return String(raw || 'object').trim().toLowerCase().slice(0, 48);
@@ -465,7 +667,13 @@ export function isPhoneObject(category: string): boolean {
 }
 
 export function isStudyAllowedObject(category: string): boolean {
-  return STUDY_ALLOWED_CATEGORIES.has(normalizeObjectCategory(category));
+  const norm = normalizeObjectCategory(category);
+  return (
+    STUDY_TOOL_CATEGORIES.has(norm) ||
+    AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES.has(norm) ||
+    DECOR_CATEGORIES.has(norm) ||
+    HOUSEHOLD_CATEGORIES.has(norm)
+  );
 }
 
 export function isDistractorObject(category: string): boolean {
@@ -474,22 +682,35 @@ export function isDistractorObject(category: string): boolean {
 
 export function getDistractorGroupVi(category: string, lang: 'vi' | 'en' = 'vi'): string {
   const norm = normalizeObjectCategory(category);
-  if (isStudyAllowedObject(norm)) {
-    return lang === 'en' ? 'Study item (Safe · Focused)' : 'Đồ dùng học tập (An toàn · Tập trung)';
+  const role = getObjectRole(norm);
+  if (role === 'study') {
+    return lang === 'en' ? 'Study Tool (Safe · Focused)' : 'Vật dụng học tập (An toàn · Tập trung)';
   }
-  if (DEVICE_DISTRACTION_CATEGORIES.has(norm)) {
-    return lang === 'en' ? 'Entertainment / Phone' : 'Thiết bị giải trí / Liên lạc';
+  if (role === 'decor') {
+    return lang === 'en' ? 'Decor Item (Safe Background)' : 'Đồ trang trí (An toàn nền)';
   }
-  if (ENTERTAINMENT_PLAY_CATEGORIES.has(norm)) {
-    return lang === 'en' ? 'Play / Entertainment' : 'Vui chơi / Giải trí';
+  if (role === 'household') {
+    return lang === 'en' ? 'Household Item (Safe)' : 'Đồ gia dụng an toàn';
   }
-  if (BEAUTY_PERSONAL_CATEGORIES.has(norm)) {
-    return lang === 'en' ? 'Beauty / Personal' : 'Làm đẹp / Cá nhân';
+  if (role === 'ambiguous') {
+    return lang === 'en' ? 'Dual-Use Tech (Context Check)' : 'Thiết bị đa năng (Xét ngữ cảnh)';
   }
-  if (FOOD_SNACK_CATEGORIES.has(norm)) {
-    return lang === 'en' ? 'Food / Snack' : 'Đồ ăn / Đồ uống khác';
+  if (['cell phone', 'game console', 'joystick', 'wireless earbuds', 'headphones', 'smartwatch', 'watch', 'music player'].includes(norm)) {
+    return lang === 'en' ? 'Entertainment Tech / Phone' : 'Thiết bị giải trí / Điện thoại';
   }
-  return lang === 'en' ? 'Everyday object (Non-study)' : 'Đồ vật khác (Không phải học tập)';
+  if (['rubik cube', 'toy car', 'toy figure', 'fidget spinner', 'pop it', 'playing cards', 'teddy', 'teddy bear', 'slime', 'puzzle toy', 'sports ball', 'frisbee'].includes(norm)) {
+    return lang === 'en' ? 'Toys / Play Distractor' : 'Đồ chơi gây mất tập trung';
+  }
+  if (['snack packet', 'candy', 'chocolate', 'soda bottle', 'milk tea', 'instant noodles', 'apple', 'banana', 'orange', 'pizza', 'donut', 'cake', 'sandwich'].includes(norm)) {
+    return lang === 'en' ? 'Food / Snacks' : 'Đồ ăn vặt / Nước ngọt';
+  }
+  if (['magazine', 'comic book', 'novel'].includes(norm)) {
+    return lang === 'en' ? 'Leisure Reading' : 'Truyện / Tạp chí giải trí';
+  }
+  if (['makeup mirror', 'cosmetic', 'hand mirror', 'hair drier'].includes(norm)) {
+    return lang === 'en' ? 'Mirror / Cosmetics' : 'Gương / Đồ trang điểm';
+  }
+  return lang === 'en' ? 'Other Distractor' : 'Vật gây mất tập trung';
 }
 
 export function mapImageNetToStudyCategory(rawCategory: string): string | null {
@@ -505,17 +726,17 @@ export function mapImageNetToStudyCategory(rawCategory: string): string | null {
   return null;
 }
 
-export function mapImageNetToDistractorCategory(rawCategory: string): string | null {
+export function mapImageNetToMappedItem(rawCategory: string): { category: string; labelVi: string } | null {
   const norm = normalizeObjectCategory(rawCategory).replace(/_/g, ' ').split(',')[0].trim();
-  if (IMAGENET_DISTRACTOR_CONFIRMATIONS[norm]) {
-    return IMAGENET_DISTRACTOR_CONFIRMATIONS[norm];
-  }
+  if (IMAGENET_EXTRA_VI[norm]) return IMAGENET_EXTRA_VI[norm];
+  const underscore = norm.replace(/ /g, '_');
+  if (IMAGENET_EXTRA_VI[underscore]) return IMAGENET_EXTRA_VI[underscore];
   return null;
 }
 
 export function extractStudyItemFromImageNet(
   categories: { categoryName?: string; score?: number }[],
-  minScore = 0.11
+  minScore = 0.10
 ): { category: string; score: number } | null {
   if (!categories || categories.length === 0) return null;
 
@@ -527,8 +748,8 @@ export function extractStudyItemFromImageNet(
     const score = Number(c.score || 0);
     if (score <= 0) continue;
 
-    const distractorHit = mapImageNetToDistractorCategory(raw);
-    if (distractorHit && score > bestDistractorScore) {
+    const mapped = mapImageNetToMappedItem(raw);
+    if (mapped && getObjectRole(mapped.category) === 'distractor' && score > bestDistractorScore) {
       bestDistractorScore = score;
     }
 
@@ -539,20 +760,17 @@ export function extractStudyItemFromImageNet(
   }
 
   if (!bestStudy) return null;
-  if (bestDistractorScore >= bestStudy.score * 1.45 && bestDistractorScore >= 0.28) {
+  if (bestDistractorScore >= bestStudy.score * 1.4 && bestDistractorScore >= 0.28) {
     return null;
   }
   return bestStudy;
 }
 
-/**
- * Universal ImageNet extractor: ensures almost ANY physical object ("cái gì cũng nhận diện được")
- * maps cleanly to either a study item (Safe · Focused), a phone, or a translated everyday object.
- */
 export function extractUniversalImageNetObject(
   categories: { categoryName?: string; score?: number }[],
-  minStudyScore = 0.11,
-  minGeneralScore = 0.24
+  minStudyScore = 0.10,
+  minGeneralScore = 0.20,
+  normBox?: { x: number; y: number; width: number; height: number }
 ): { category: string; labelVi: string; score: number; isStudy: boolean } | null {
   if (!categories || categories.length === 0) return null;
 
@@ -565,6 +783,8 @@ export function extractUniversalImageNetObject(
       isStudy: true,
     };
   }
+
+  const area = normBox ? normBox.width * normBox.height : 0.2;
 
   for (const c of categories.slice(0, 5)) {
     const raw = normalizeObjectCategory(c.categoryName || '').split(',')[0].trim();
@@ -582,18 +802,26 @@ export function extractUniversalImageNetObject(
       };
     }
 
-    const mappedDistractor = mapImageNetToDistractorCategory(spaced);
-    if (mappedDistractor) {
+    // Wall art / framed painting heuristic when rectangular upper background frame appears
+    if (
+      (spaced.includes('frame') || spaced.includes('altar') || spaced.includes('brass')) &&
+      normBox &&
+      normBox.y < 0.52
+    ) {
       return {
-        category: mappedDistractor,
-        labelVi: translateObjectLabelVi(mappedDistractor),
+        category: 'painting',
+        labelVi: 'Bức tranh',
         score,
-        isStudy: isStudyAllowedObject(mappedDistractor),
+        isStudy: true,
       };
     }
 
     const extra = IMAGENET_EXTRA_VI[raw] || IMAGENET_EXTRA_VI[spaced];
     if (extra) {
+      // Distinguish real full-sized cars outdoors vs small toy cars inside a desk/hand ROI
+      if (extra.category === 'toy car' && area > 0.48) {
+        continue;
+      }
       return {
         category: extra.category,
         labelVi: extra.labelVi,
@@ -614,10 +842,6 @@ export function extractUniversalImageNetObject(
   return null;
 }
 
-/**
- * Prevents EfficientDet from misclassifying books, remotes, mice, laptops, bottles,
- * cups, handbags, or toys as "cell phone" when geometry mismatches AND there's no phone confirmation.
- */
 export function pickBestObjectCategory(
   categories: { categoryName?: string; score?: number }[],
   normBox?: { width: number; height: number }
@@ -652,14 +876,6 @@ export function pickBestObjectCategory(
   return top;
 }
 
-/**
- * Combines COCO ObjectDetector output + ImageNet 1000-class ROI classification
- * + Hand grip geometry + Dual-Sided Phone Surface Analyzer (Front Screen & Back Camera/Case)
- * to accurately identify:
- *  - Pens, pencils, rulers, erasers, pencil cases, notebooks, calculators -> SAFE & FOCUSED
- *  - Smartphones (Front Screen & Rear Camera/Case) -> PHONE ALERT (with anti-pencil-case guard)
- *  - Almost ANY everyday object from 1000+ ImageNet classes
- */
 export function resolveHybridObjectCategory(params: {
   cocoCategories: { categoryName?: string; score?: number }[];
   normBox: { x: number; y: number; width: number; height: number };
@@ -677,10 +893,16 @@ export function resolveHybridObjectCategory(params: {
   const picked = pickBestObjectCategory(cocoCategories, normBox);
   if (!picked) return null;
 
-  const cocoCat = normalizeObjectCategory(picked.category);
+  let cocoCat = normalizeObjectCategory(picked.category);
   const aspect = normBox.width / Math.max(0.01, normBox.height);
-  const isSlenderShape = aspect >= 2.0 || aspect <= 0.46;
+  const area = normBox.width * normBox.height;
+  const isSlenderShape = aspect >= 1.9 || aspect <= 0.48;
   const confusable = PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES.has(cocoCat);
+
+  // Small COCO 'car' / 'truck' inside classroom desk or hand is a Toy Car (Xe đồ chơi)
+  if ((cocoCat === 'car' || cocoCat === 'truck') && (nearHandPinch || area < 0.25)) {
+    cocoCat = 'toy car';
+  }
 
   const rawCocoPhoneCat = cocoCategories.find(
     (c) => normalizeObjectCategory(c.categoryName || '') === 'cell phone'
@@ -706,15 +928,12 @@ export function resolveHybridObjectCategory(params: {
     }
   }
 
-  // Strong stationery signal from ImageNet (protects pencil cases, notebooks, rulers, pens, calculators)
-  const studyMatch = imgCats.length > 0 ? extractStudyItemFromImageNet(imgCats, confusable ? 0.08 : 0.13) : null;
+  // 1. Protect genuine study stationery (including small erasers, sharpeners, USBs, rulers, pencil cases)
+  const studyMatch = imgCats.length > 0 ? extractStudyItemFromImageNet(imgCats, confusable ? 0.08 : 0.12) : null;
   const isHardStationery =
     studyMatch &&
-    ['pen', 'pencil', 'pencil case', 'pencil sharpener', 'eraser', 'ruler', 'notebook', 'binder', 'book', 'calculator'].includes(
-      studyMatch.category
-    );
+    STUDY_TOOL_CATEGORIES.has(studyMatch.category);
 
-  // 1. Protect genuine stationery against phone/remote misclassification unless strong rear camera bump + COCO phone override
   if (
     isHardStationery &&
     studyMatch &&
@@ -734,11 +953,10 @@ export function resolveHybridObjectCategory(params: {
   const frontScore = phoneSurface?.frontScore || 0;
   const phoneAspect = phoneSurface?.isPhoneAspect ?? (aspect >= 0.32 && aspect <= 0.88);
 
-  // 2A. COCO spotted cell phone (even at low 0.14..0.35 score when corroborated by surface/ImageNet/hand)
   if (
-    rawCocoPhoneScore >= 0.15 &&
+    rawCocoPhoneScore >= 0.14 &&
     phoneAspect &&
-    (rawCocoPhoneScore >= 0.34 ||
+    (rawCocoPhoneScore >= 0.32 ||
       hasFrontImgPhone ||
       hasRearImgPhone ||
       frontScore >= 0.38 ||
@@ -764,7 +982,6 @@ export function resolveHybridObjectCategory(params: {
     };
   }
 
-  // 2B. COCO confused rear/front phone with 'remote', 'book', 'handbag', 'suitcase', 'tv', 'clock', 'mouse', 'scissors'
   const phoneConfusableCoco = new Set(['remote', 'book', 'handbag', 'suitcase', 'tv', 'clock', 'mouse', 'scissors']);
   if (phoneConfusableCoco.has(cocoCat) && phoneAspect && !isHardStationery) {
     const rearConfirmed =
@@ -793,16 +1010,21 @@ export function resolveHybridObjectCategory(params: {
     }
   }
 
-  // 3. Any study item detected in ImageNet inside this ROI
-  if (studyMatch) {
+  // 3. Large tablet check: COCO 'tv' or 'book' or 'laptop' that ImageNet identifies as hand-held tablet
+  const tabletHit = imgCats.some((c) => {
+    const nm = normalizeObjectCategory(c.categoryName || '').replace(/_/g, ' ').split(',')[0].trim();
+    return (nm === 'hand-held computer' || nm === 'handheld computer' || nm === 'ipod') && Number(c.score || 0) >= 0.14;
+  });
+  if (tabletHit && area >= 0.045) {
     return {
-      category: studyMatch.category,
-      score: Number(Math.max(picked.score, Math.min(0.95, studyMatch.score * 1.45 + 0.35)).toFixed(3)),
-      reclassifiedFrom: cocoCat !== studyMatch.category ? cocoCat : undefined,
+      category: 'tablet',
+      labelViOverride: 'Máy tính bảng',
+      score: Number(Math.max(0.7, picked.score).toFixed(3)),
+      reclassifiedFrom: cocoCat,
     };
   }
 
-  // 4. Slender pen/pencil affinity guard when ImageNet hints pen-like geometry or hand is holding it
+  // 4. Slender pen/pencil affinity guard (protects small pens/pencils/rulers from toothbrush/knife/fork/spoon mistakes)
   const hasPenAffinity = imgCats.some((c) => {
     const nm = normalizeObjectCategory(c.categoryName || '').replace(/_/g, ' ').split(',')[0].trim();
     return (IMAGENET_PEN_AFFINITY_CLUES.has(nm) || Boolean(mapImageNetToStudyCategory(nm))) && Number(c.score || 0) >= 0.08;
@@ -814,12 +1036,11 @@ export function resolveHybridObjectCategory(params: {
   ) {
     return {
       category: 'pen',
-      score: Number(Math.max(0.68, picked.score).toFixed(3)),
+      score: Number(Math.max(0.7, picked.score).toFixed(3)),
       reclassifiedFrom: cocoCat,
     };
   }
 
-  // 5. Fallback hand-grip geometry guard for slender pen even if ImageClassifier not loaded
   if (
     nearHandPinch &&
     (cocoCat === 'toothbrush' ||
@@ -828,15 +1049,15 @@ export function resolveHybridObjectCategory(params: {
   ) {
     return {
       category: 'pen',
-      score: Number(Math.max(0.64, picked.score).toFixed(3)),
+      score: Number(Math.max(0.66, picked.score).toFixed(3)),
       reclassifiedFrom: cocoCat,
     };
   }
 
-  // 6. Universal ImageNet object upgrade when COCO is uncertain or misses the specific everyday item
+  // 5. Universal ImageNet refinement (decor/paintings/plants, snacks/comic books, small stationery, gadgets)
   if (imgCats.length > 0 && cocoCat !== 'person') {
-    const uni = extractUniversalImageNetObject(imgCats, 0.11, picked.score < 0.45 ? 0.22 : 0.46);
-    if (uni && (picked.score < 0.45 || uni.score >= 0.48)) {
+    const uni = extractUniversalImageNetObject(imgCats, 0.10, picked.score < 0.45 ? 0.19 : 0.42, normBox);
+    if (uni && (picked.score < 0.45 || uni.score >= 0.44 || (cocoCat === 'book' && ['comic book', 'magazine', 'novel', 'workbook', 'notebook'].includes(uni.category)))) {
       return {
         category: uni.category,
         labelViOverride: uni.labelVi,
@@ -846,5 +1067,8 @@ export function resolveHybridObjectCategory(params: {
     }
   }
 
-  return picked;
+  return {
+    category: cocoCat,
+    score: picked.score,
+  };
 }

@@ -20,6 +20,46 @@ export interface DetectedObjectAppearance {
   confidence: number;
 }
 
+export type ObjectPrimaryGroup = 'study_tool' | 'decor' | 'distractor';
+export type ObjectEvaluationSource = 'gemini_prompt' | 'local_context';
+export type ObjectRole = 'study' | 'decor' | 'household' | 'ambiguous' | 'distractor';
+export type ObjectUsageStatus =
+  | 'active_study'
+  | 'passive_study'
+  | 'decor_background'
+  | 'household_background'
+  | 'unused_background'
+  | 'active_distractor';
+
+export interface ObjectInteractionSignalsSnapshot {
+  nearHandPinch: boolean;
+  nearWrist: boolean;
+  nearFaceOrMouth: boolean;
+  gazeDirectedAtObject: boolean;
+  hasStudyToolsNearby: boolean;
+  studentHeadDownOrFocused: boolean;
+}
+
+export interface ObjectInteractionContext extends ObjectInteractionSignalsSnapshot {
+  primaryGroup: ObjectPrimaryGroup;
+  subRole: ObjectRole;
+  isBeingUsed: boolean;
+  usageStatus: ObjectUsageStatus;
+  usageVerdictVi: string;
+  classContext?: ClassContextId;
+  studentName?: string;
+  surfaceSide?: 'front' | 'back' | 'unknown';
+}
+
+export interface ObjectContextEvaluationResult {
+  primaryGroup: ObjectPrimaryGroup;
+  subRole: ObjectRole;
+  isDistractor: boolean;
+  isInteracting: boolean;
+  reasonVi: string;
+  evaluatedBy: ObjectEvaluationSource;
+}
+
 export interface DetectedObjectRecord {
   id: string;
   category: string;
@@ -28,6 +68,10 @@ export interface DetectedObjectRecord {
   detectionCount: number;
   maxConfidence: number;
   isDistractor: boolean;
+  primaryGroup?: ObjectPrimaryGroup;
+  subRole?: ObjectRole;
+  botReasonVi?: string;
+  evaluatedBy?: ObjectEvaluationSource;
   firstSeenAt: string;
   lastSeenAt: string;
   lastExitedAt: string | null;
@@ -42,6 +86,13 @@ export interface LiveDetectedObject {
   isPhone: boolean;
   surfaceSide?: 'front' | 'back' | 'unknown';
   isDistractor: boolean;
+  primaryGroup?: ObjectPrimaryGroup;
+  objectRole?: ObjectRole;
+  usageStatus?: ObjectUsageStatus;
+  usageVerdictVi?: string;
+  isBeingUsed?: boolean;
+  evaluatedBy?: ObjectEvaluationSource;
+  interactionSignals?: ObjectInteractionSignalsSnapshot;
   holdMs?: number;
   holdTargetMs?: number;
   triggeredDistraction?: boolean;
@@ -92,6 +143,12 @@ export interface BotDetectedItem {
   groupVi: string;
   confidence: number;
   isDistractor: boolean;
+  primaryGroup?: ObjectPrimaryGroup;
+  objectRole?: ObjectRole;
+  usageStatus?: ObjectUsageStatus;
+  usageVerdictVi?: string;
+  isBeingUsed?: boolean;
+  evaluatedBy?: ObjectEvaluationSource;
   surfaceSide?: 'front' | 'back' | 'unknown';
   bbox?: {
     x: number;
@@ -113,6 +170,9 @@ export interface BotChatMessage {
   savedToStorage?: boolean;
   imagePreviewUrl?: string;
   detectedItems?: BotDetectedItem[];
+  primaryGroup?: ObjectPrimaryGroup;
+  subRole?: ObjectRole;
+  evaluatedBy?: ObjectEvaluationSource;
 }
 
 export interface StudentProfile {

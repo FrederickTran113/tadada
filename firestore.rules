@@ -322,6 +322,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'ownerId', 'category', 'labelVi', 'currentlyInFrame',
         'detectionCount', 'maxConfidence', 'isDistractor',
+        'primaryGroup', 'subRole', 'botReasonVi', 'evaluatedBy',
         'firstSeenAt', 'lastSeenAt', 'lastExitedAt', 'recentAppearances',
         'createdAt', 'updatedAt'
       ]) &&
@@ -336,6 +337,10 @@ service cloud.firestore {
       data.detectionCount is int && data.detectionCount >= 1 &&
       data.maxConfidence is number && data.maxConfidence >= 0 && data.maxConfidence <= 1 &&
       data.isDistractor is bool &&
+      (!('primaryGroup' in data) || (data.primaryGroup is string && data.primaryGroup in ['study_tool', 'decor', 'distractor'])) &&
+      (!('subRole' in data) || (data.subRole is string && data.subRole in ['study', 'decor', 'household', 'ambiguous', 'distractor'])) &&
+      (!('botReasonVi' in data) || (data.botReasonVi is string && data.botReasonVi.size() <= 240)) &&
+      (!('evaluatedBy' in data) || (data.evaluatedBy is string && data.evaluatedBy in ['gemini_prompt', 'local_context'])) &&
       data.firstSeenAt is string && data.firstSeenAt.size() >= 1 && data.firstSeenAt.size() <= 40 &&
       data.lastSeenAt is string && data.lastSeenAt.size() >= 1 && data.lastSeenAt.size() <= 40 &&
       data.lastExitedAt is string && data.lastExitedAt.size() <= 40 &&
@@ -527,7 +532,8 @@ service cloud.firestore {
           hasValidParentUser(userId) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'labelVi', 'currentlyInFrame', 'detectionCount', 'maxConfidence',
-            'isDistractor', 'lastSeenAt', 'lastExitedAt', 'recentAppearances', 'updatedAt'
+            'isDistractor', 'primaryGroup', 'subRole', 'botReasonVi', 'evaluatedBy',
+            'lastSeenAt', 'lastExitedAt', 'recentAppearances', 'updatedAt'
           ]);
         allow delete: if isValidId(userId) && isValidId(objectId) && isVerifiedOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       }

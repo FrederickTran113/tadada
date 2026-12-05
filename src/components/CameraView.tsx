@@ -39,17 +39,24 @@ import type {
   LiveDetectedObject,
   LiveFaceMetrics,
   MeasurementSession,
+  ObjectEvaluationSource,
+  ObjectInteractionContext,
+  ObjectPrimaryGroup,
+  ObjectRole,
   StorageSnapshot,
   StudentProfile,
 } from '../types';
 import { CONTEXT_LABELS, SENSITIVITY_NAMES, tr } from '../lib/i18n';
+import { buildInteractionSignature, evaluateObjectContextWithBot } from '../lib/backgroundBot';
 import { playAlertBeep } from '../lib/storageClient';
 import {
   PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES,
+  STUDY_TOOL_CATEGORIES,
   extractStudyItemFromImageNet,
   extractUniversalImageNetObject,
   formatPhoneLabelWithSide,
   getDistractorGroupVi,
+  getObjectRole,
   isDistractorObject,
   isPhoneObject,
   isStudyAllowedObject,
@@ -104,9 +111,21 @@ export interface LiveTimelineSample {
   sei: number;
 }
 
+export interface BotLiveObjectVerdict {
+  primaryGroup: ObjectPrimaryGroup;
+  subRole: ObjectRole;
+  isDistractor: boolean;
+  isBeingUsed: boolean;
+  reasonVi: string;
+  evaluatedBy: ObjectEvaluationSource;
+  updatedAtMs: number;
+  interactionSig: string;
+}
+
 interface CameraViewProps {
   storage: StorageSnapshot;
   selectedStudentId: string;
+  botObjectVerdicts?: Record<string, BotLiveObjectVerdict>;
   onSelectStudent: (id: string) => void;
   onAddStudent: (name: string) => Promise<StudentProfile>;
   onAutoRegisterPerson: (suggestedName: string, faceSignatures: number[][]) => Promise<StudentProfile>;
@@ -133,6 +152,7 @@ interface CameraViewProps {
     isDistractor: boolean;
     incrementCount: boolean;
     currentlyInFrame: boolean;
+    interactionContext?: ObjectInteractionContext;
   }) => Promise<void>;
   onMarkObjectsExited?: (objectIds: string[]) => Promise<void>;
   onCommitMultiSessions: (items: MultiCommitItem[]) => Promise<void>;
@@ -219,8 +239,8 @@ function createHeadDownTracker(): HeadDownTrackerState {
   };
 }
 
-function toSafeRoi(box: { x: number; y: number; width: number; height: number }, pad = 0.06) {
-  const minSpan = 0.14;
+function toSafeRoi(box: { x: number; y: number; width: number; height: number }, pad = 0.05) {
+  const minSpan = 0.12;
   const cx = box.x + box.width / 2;
   const cy = box.y + box.height / 2;
   const halfW = Math.max(minSpan / 2, box.width / 2 + pad);
@@ -246,12 +266,32 @@ function computeHandGripRegions(landmarksList: { x: number; y: number }[][]) {
         if (p.x > maxX) maxX = p.x;
         if (p.y > maxY) maxY = p.y;
       }
-      const w = Math.max(0.08, maxX - minX);
-      const h = Math.max(0.08, maxY - minY);
-      const padX = w * 0.45;
-      const padY = h * 0.45;
+      const w = Math.max(0.07, maxX - minX);
+      const h = Math.max(0.07, maxY - minY);
+      const padX = w * 0.42;
+      const padY = h * 0.42;
       const x = Math.max(0, minX - padX);
       const y = Math.max(0, minY - padY);
+
+      const thumb = pts[4];
+      const indexTip = pts[8];
+      const px = (thumb.x + indexTip.x) / 2;
+      const py = (thumb.y + indexTip.y) / 2;
+      const pinchSpan = Math.max(0.11, Math.hypot(thumb.x - indexTip.x, thumb.y - indexTip.y) * 2.2);
+      const pLeft = Math.max(0, px - pinchSpan / 2);
+      const pTop = Math.max(0, py - pinchSpan / 2);
+
+      const wrist = pts[0];
+      const wristSpan = 0.12;
+      const wristBox = wrist
+        ? {
+            x: Math.max(0, wrist.x - wristSpan / 2),
+            y: Math.max(0, wrist.y - wristSpan / 2),
+            width: Math.min(1 - Math.max(0, wrist.x - wristSpan / 2), wristSpan),
+            height: Math.min(1 - Math.max(0, wrist.y - wristSpan / 2), wristSpan),
+          }
+        : undefined;
+
       return {
         box: {
           x,
@@ -260,6 +300,14 @@ function computeHandGripRegions(landmarksList: { x: number; y: number }[][]) {
           height: Math.min(1 - y, h + padY * 2),
         },
         pinchPoints: [pts[4], pts[8], pts[12]].filter(Boolean),
+        wristPoint: wrist,
+        pinchBox: {
+          x: pLeft,
+          y: pTop,
+          width: Math.min(1 - pLeft, pinchSpan),
+          height: Math.min(1 - pTop, pinchSpan),
+        },
+        wristBox,
       };
     });
 }
@@ -278,10 +326,10 @@ function isBoxNearHandGrip(
     if (inter / union > 0.08) return true;
     for (const pt of h.pinchPoints) {
       if (
-        pt.x >= box.x - 0.08 &&
-        pt.x <= box.x + box.width + 0.08 &&
-        pt.y >= box.y - 0.08 &&
-        pt.y <= box.y + box.height + 0.08
+        pt.x >= box.x - 0.07 &&
+        pt.x <= box.x + box.width + 0.07 &&
+        pt.y >= box.y - 0.07 &&
+        pt.y <= box.y + box.height + 0.07
       ) {
         return true;
       }
@@ -290,9 +338,135 @@ function isBoxNearHandGrip(
   return false;
 }
 
+function isBoxNearWrist(
+  box: { x: number; y: number; width: number; height: number },
+  handBoxes: ReturnType<typeof computeHandGripRegions>
+): boolean {
+  for (const h of handBoxes) {
+    const w = h.wristPoint;
+    if (!w) continue;
+    if (
+      w.x >= box.x - 0.07 &&
+      w.x <= box.x + box.width + 0.07 &&
+      w.y >= box.y - 0.07 &&
+      w.y <= box.y + box.height + 0.07
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function applyBotContextToLiveObjects(
+  objects: LiveDetectedObject[],
+  faces: LandmarkPoint[][],
+  metricsList: LiveFaceMetrics[],
+  handBoxes: ReturnType<typeof computeHandGripRegions>,
+  lang: 'vi' | 'en',
+  botObjectVerdicts?: Record<string, BotLiveObjectVerdict>,
+  nowWallMs: number = Date.now()
+): LiveDetectedObject[] {
+  const faceBounds = faces.map((pts) => {
+    let minX = 1;
+    let minY = 1;
+    let maxX = 0;
+    let maxY = 0;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { minX, minY, maxX, maxY, cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 };
+  });
+
+  const hasStudyToolsNearby = objects.some(
+    (o) => getObjectRole(o.category) === 'study' && o.category !== 'person'
+  );
+  const studentHeadDownOrFocused = metricsList.some(
+    (m) => (m.headDownHoldMs || 0) > 400 || Math.abs(m.yawDeg) < 16
+  );
+
+  return objects.map((obj) => {
+    const nearHandPinch = isBoxNearHandGrip(obj.bbox, handBoxes);
+    const nearWrist = isBoxNearWrist(obj.bbox, handBoxes);
+    const objCx = obj.bbox.x + obj.bbox.width / 2;
+    const objCy = obj.bbox.y + obj.bbox.height / 2;
+
+    const nearFaceOrMouth = faceBounds.some(
+      (fb) =>
+        objCx >= fb.minX - 0.10 &&
+        objCx <= fb.maxX + 0.10 &&
+        objCy >= fb.minY - 0.06 &&
+        objCy <= fb.maxY + 0.12
+    );
+
+    const gazeDirectedAtObject = metricsList.some((m, idx) => {
+      const fb = faceBounds[idx];
+      if (!fb) return false;
+      const dx = objCx - fb.cx;
+      const alignedHoriz = Math.abs(dx) < 0.16 || (dx > 0.08 && m.yawDeg > 8) || (dx < -0.08 && m.yawDeg < -8);
+      const lookingDownOrDirect = objCy > fb.cy ? m.pitchDeg >= 4 : Math.abs(m.pitchDeg) < 18;
+      return alignedHoriz && lookingDownOrDirect && (nearHandPinch || nearFaceOrMouth || obj.bbox.y >= 0.36);
+    });
+
+    const botEval = evaluateObjectContextWithBot({
+      category: obj.category,
+      labelVi: obj.labelVi,
+      confidence: obj.confidence,
+      bbox: obj.bbox,
+      nearHandPinch,
+      nearWrist,
+      nearFaceOrMouth,
+      gazeDirectedAtObject,
+      hasStudyToolsNearby,
+      studentHeadDownOrFocused,
+      lang,
+    });
+
+    const interactionSignals = {
+      nearHandPinch,
+      nearWrist,
+      nearFaceOrMouth,
+      gazeDirectedAtObject,
+      hasStudyToolsNearby,
+      studentHeadDownOrFocused,
+    };
+
+    const localSig = buildInteractionSignature({
+      primaryGroup: botEval.primaryGroup,
+      subRole: botEval.objectRole,
+      isBeingUsed: botEval.isBeingUsed,
+      gazeDirectedAtObject,
+      nearHandPinch,
+      hasStudyToolsNearby,
+    });
+
+    const serverVerdict = botObjectVerdicts?.[obj.key];
+    const canApplyServerVerdict =
+      Boolean(serverVerdict) &&
+      nowWallMs - (serverVerdict?.updatedAtMs || 0) <= 60_000 &&
+      serverVerdict?.interactionSig === localSig;
+
+    return {
+      ...obj,
+      isDistractor: canApplyServerVerdict ? serverVerdict!.isDistractor : botEval.isDistractor,
+      primaryGroup: canApplyServerVerdict ? serverVerdict!.primaryGroup : botEval.primaryGroup,
+      objectRole: canApplyServerVerdict ? serverVerdict!.subRole : botEval.objectRole,
+      usageStatus: botEval.usageStatus,
+      usageVerdictVi: canApplyServerVerdict ? serverVerdict!.reasonVi : botEval.usageVerdictVi,
+      isBeingUsed: canApplyServerVerdict ? serverVerdict!.isBeingUsed : botEval.isBeingUsed,
+      evaluatedBy: canApplyServerVerdict ? serverVerdict!.evaluatedBy : 'local_context',
+      interactionSignals,
+      distractorGroupVi: botEval.groupVi,
+    };
+  });
+}
+
 export function CameraView({
   storage,
   selectedStudentId,
+  botObjectVerdicts,
   onSelectStudent,
   onAddStudent,
   onAutoRegisterPerson,
@@ -418,6 +592,7 @@ export function CameraView({
   const lastSharpnessValRef = useRef<number>(26);
   const lastObjectRunRef = useRef<number>(0);
   const lastHandStudyRunRef = useRef<number>(0);
+  const deskProbeCycleRef = useRef<number>(0);
   const latestHandBoxesRef = useRef<ReturnType<typeof computeHandGripRegions>>([]);
   const cachedClassifierStudyRef = useRef<{ item: LiveDetectedObject; expiresAt: number }[]>([]);
   const latestObjectsRef = useRef<LiveDetectedObject[]>([]);
@@ -432,6 +607,7 @@ export function CameraView({
         category: string;
         labelVi: string;
         isDistractor: boolean;
+        isBeingUsed: boolean;
       }
     >
   >(new Map());
@@ -449,6 +625,7 @@ export function CameraView({
   const propsRef = useRef({
     storage,
     selectedStudentId,
+    botObjectVerdicts,
     trackAssignments,
     showBox,
     showPersonBox,
@@ -464,6 +641,7 @@ export function CameraView({
   propsRef.current = {
     storage,
     selectedStudentId,
+    botObjectVerdicts,
     trackAssignments,
     showBox,
     showPersonBox,
@@ -484,8 +662,9 @@ export function CameraView({
   }, [primaryMetric, mode, onLiveSeiChange]);
 
   const syncDetectedObjectsState = useCallback(
-    (detected: LiveDetectedObject[], now: number) => {
+    (detected: LiveDetectedObject[], now: number, studentName?: string) => {
       const tracker = activeObjectTrackerRef.current;
+      const currentClassContext = propsRef.current.storage.classContext;
 
       // Deduplicate by object key within same frame (keep highest confidence)
       const bestPerKey = new Map<string, LiveDetectedObject>();
@@ -496,8 +675,26 @@ export function CameraView({
         }
       }
 
+      const buildContext = (obj: LiveDetectedObject): ObjectInteractionContext => ({
+        primaryGroup: obj.primaryGroup || 'study_tool',
+        subRole: obj.objectRole || getObjectRole(obj.category),
+        isBeingUsed: Boolean(obj.isBeingUsed),
+        usageStatus: obj.usageStatus || (obj.isDistractor ? 'active_distractor' : 'passive_study'),
+        usageVerdictVi: obj.usageVerdictVi || '',
+        nearHandPinch: Boolean(obj.interactionSignals?.nearHandPinch),
+        nearWrist: Boolean(obj.interactionSignals?.nearWrist),
+        nearFaceOrMouth: Boolean(obj.interactionSignals?.nearFaceOrMouth),
+        gazeDirectedAtObject: Boolean(obj.interactionSignals?.gazeDirectedAtObject),
+        hasStudyToolsNearby: Boolean(obj.interactionSignals?.hasStudyToolsNearby),
+        studentHeadDownOrFocused: Boolean(obj.interactionSignals?.studentHeadDownOrFocused),
+        classContext: currentClassContext,
+        studentName,
+        surfaceSide: obj.surfaceSide,
+      });
+
       for (const [key, obj] of bestPerKey.entries()) {
         const existingTrack = tracker.get(key);
+        const nowUsing = Boolean(obj.isBeingUsed);
         if (!existingTrack) {
           tracker.set(key, {
             lastSeenMs: now,
@@ -506,6 +703,7 @@ export function CameraView({
             category: obj.category,
             labelVi: obj.labelVi,
             isDistractor: obj.isDistractor,
+            isBeingUsed: nowUsing,
           });
           if (onUpsertObjectDetection) {
             void onUpsertObjectDetection({
@@ -516,13 +714,21 @@ export function CameraView({
               isDistractor: obj.isDistractor,
               incrementCount: true,
               currentlyInFrame: true,
+              interactionContext: buildContext(obj),
             });
           }
         } else {
           existingTrack.lastSeenMs = now;
           existingTrack.maxConf = Math.max(existingTrack.maxConf, obj.confidence);
-          if (now - existingTrack.lastSyncedMs >= 12000 && onUpsertObjectDetection) {
+          const stateFlipped =
+            existingTrack.isDistractor !== obj.isDistractor ||
+            existingTrack.isBeingUsed !== nowUsing;
+          const elapsed = now - existingTrack.lastSyncedMs;
+
+          if ((elapsed >= 12000 || (stateFlipped && elapsed >= 2200)) && onUpsertObjectDetection) {
             existingTrack.lastSyncedMs = now;
+            existingTrack.isDistractor = obj.isDistractor;
+            existingTrack.isBeingUsed = nowUsing;
             void onUpsertObjectDetection({
               id: key,
               category: obj.category,
@@ -531,6 +737,7 @@ export function CameraView({
               isDistractor: obj.isDistractor,
               incrementCount: false,
               currentlyInFrame: true,
+              interactionContext: buildContext(obj),
             });
           }
         }
@@ -1243,7 +1450,7 @@ export function CameraView({
         });
 
         const activeStudyObjectsInFrame = detectedObjects
-          .filter((o) => !o.isDistractor && o.category !== 'person')
+          .filter((o) => !o.isDistractor && o.category !== 'person' && getObjectRole(o.category) === 'study')
           .map((o) => o.labelVi);
 
         const scored = scoreFaceMetrics({
@@ -1272,28 +1479,28 @@ export function CameraView({
           studyObjectsInFrame: activeStudyObjectsInFrame,
         });
 
-        // Yawn >= 0.5s fires IMMEDIATELY as 1 episode
+        // Yawn >= 7s fires as 1 episode
         if (yawnEval.yawnTriggered && scored.calibrated) {
-          recordDistractionEpisode('YAWN', 'Ngáp rộng (>= 0.5s) — 1 lần mất tập trung', scored.sei);
+          recordDistractionEpisode('YAWN', 'Ngáp kéo dài (>= 7 giây) — 1 lần mất tập trung', scored.sei);
           activeAcc.distractActive = true;
         }
 
-        // Head bowed down > 10s fires IMMEDIATELY as 1 episode
+        // Head bowed down > 3 minutes (during lecture/qa) fires as 1 episode
         if (headDownEval.headDownTriggered && scored.calibrated) {
-          recordDistractionEpisode('HEAD_DOWN', 'Cúi đầu quá 10 giây — 1 lần mất tập trung', scored.sei);
+          recordDistractionEpisode('HEAD_DOWN', 'Cúi đầu quá 3 phút — 1 lần mất tập trung', scored.sei);
           if (st.settings.soundEnabled) playAlertBeep(2);
           activeAcc.distractActive = true;
         }
 
-        // Continuous eye closure >= 2.0s fires IMMEDIATELY
+        // Continuous eye closure >= 2 minutes fires as sleeping/drowsy
         if (eyeClosureEval.drowsyTriggered && scored.calibrated) {
-          recordDistractionEpisode('DROWSY', 'Nhắm mắt liên tục >= 2.0 giây — buồn ngủ', scored.sei);
+          recordDistractionEpisode('DROWSY', 'Nhắm mắt liên tục >= 2 phút — ngủ gật', scored.sei);
           activeAcc.distractActive = true;
         }
 
-        // Look away >= 2.0s fires 1 episode
+        // Look away >= 45s fires 1 episode
         if (lookAwayEval.lookAwayTriggered && scored.calibrated) {
-          recordDistractionEpisode('LOOK_AWAY', 'Quay mặt đi hướng khác quá 2.0 giây — mất tập trung', scored.sei);
+          recordDistractionEpisode('LOOK_AWAY', 'Quay mặt đi hướng khác quá 45 giây — mất tập trung', scored.sei);
           activeAcc.distractActive = true;
         }
 
@@ -1343,7 +1550,17 @@ export function CameraView({
 
       prevTracksRef.current = nextTracks;
 
-      // 6. Evaluate 2-Second Non-Study Distractor Object Rule (phone/toy/beauty/etc.)
+      // 6. Background Bot Contextual Object Evaluation & 2-Second Distractor Rule
+      const contextualObjects = applyBotContextToLiveObjects(
+        detectedObjects,
+        faces,
+        metricsList,
+        latestHandBoxesRef.current,
+        lang,
+        propsRef.current.botObjectVerdicts,
+        Date.now()
+      );
+
       const primaryIdx = Math.min(activeIdx, Math.max(0, metricsList.length - 1));
       const primaryAssignedStudent =
         metricsList[primaryIdx]?.studentId
@@ -1356,14 +1573,14 @@ export function CameraView({
       const seenDistractorKeys = new Set<string>();
       let justTriggeredDistractor = false;
 
-      const enrichedObjects: LiveDetectedObject[] = detectedObjects.map((obj) => {
+      const enrichedObjects: LiveDetectedObject[] = contextualObjects.map((obj) => {
         if (!obj.isDistractor) {
           return {
             ...obj,
             holdMs: 0,
             holdTargetMs: DISTRACTOR_OBJECT_HOLD_TARGET_MS,
             triggeredDistraction: false,
-            distractorGroupVi: getDistractorGroupVi(obj.category, lang),
+            distractorGroupVi: obj.distractorGroupVi || getDistractorGroupVi(obj.category, lang),
           };
         }
 
@@ -1472,8 +1689,12 @@ export function CameraView({
         }
       }
 
-      // Sync object appearances with Cloud Firestore Storage
-      syncDetectedObjectsState(enrichedObjects, now);
+      // Sync object appearances with Cloud Firestore Storage & Gemini Contextual Prompt
+      syncDetectedObjectsState(
+        enrichedObjects,
+        now,
+        primaryAssignedStudent?.name || metricsList[primaryIdx]?.studentName
+      );
 
       // Throttle heavy React state re-renders to ~4Hz (250ms), keeping canvas overlay at full 60FPS
       const faceCountChanged = metricsList.length !== lastFaceCountUiRef.current;
@@ -1632,8 +1853,8 @@ export function CameraView({
                   delegate: del,
                 },
                 runningMode: 'VIDEO',
-                scoreThreshold: 0.14,
-                maxResults: 24,
+                scoreThreshold: 0.11,
+                maxResults: 28,
               });
               loaded = true;
               break;
@@ -1762,83 +1983,105 @@ export function CameraView({
 
             const newCachedItems: { item: LiveDetectedObject; expiresAt: number }[] = [];
             for (const h of latestHandBoxesRef.current) {
-              try {
-                const surface = analyzePhoneSurfaceSignals(v, h.box);
-                let cats: { categoryName?: string; score?: number }[] = [];
-                if (imageClassifierRef.current) {
-                  const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
-                    regionOfInterest: toSafeRoi(h.box, 0.04),
-                  });
-                  cats = clsRes.classifications?.[0]?.categories || [];
-                }
+              const roiProbes: { box: { x: number; y: number; width: number; height: number }; isWristProbe?: boolean }[] = [
+                { box: h.pinchBox },
+                { box: h.box },
+              ];
+              if (h.wristBox) {
+                roiProbes.push({ box: h.wristBox, isWristProbe: true });
+              }
 
-                const studyHit = extractStudyItemFromImageNet(cats, 0.11);
-                const isHardStationery =
-                  studyHit &&
-                  ['pen', 'pencil', 'pencil case', 'pencil sharpener', 'eraser', 'ruler', 'notebook', 'binder', 'book', 'calculator'].includes(
-                    studyHit.category
+              for (const probeRoi of roiProbes) {
+                try {
+                  const surface = analyzePhoneSurfaceSignals(v, probeRoi.box);
+                  let cats: { categoryName?: string; score?: number }[] = [];
+                  if (imageClassifierRef.current) {
+                    const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
+                      regionOfInterest: toSafeRoi(probeRoi.box, 0.03),
+                    });
+                    cats = clsRes.classifications?.[0]?.categories || [];
+                  }
+
+                  const studyHit = extractStudyItemFromImageNet(cats, 0.10);
+                  const isHardStationery = studyHit && STUDY_TOOL_CATEGORIES.has(studyHit.category);
+
+                  if (
+                    !probeRoi.isWristProbe &&
+                    !isHardStationery &&
+                    ((surface.backScore >= 0.50 && surface.backScore >= surface.frontScore) ||
+                      surface.frontScore >= 0.52)
+                  ) {
+                    const side = surface.backScore >= surface.frontScore ? 'back' : 'front';
+                    newCachedItems.push({
+                      item: {
+                        key: toObjectStorageKey('cell phone'),
+                        category: 'cell phone',
+                        labelVi: formatPhoneLabelWithSide(side, lang),
+                        confidence: Number(
+                          Math.min(0.94, 0.58 + Math.max(surface.backScore, surface.frontScore) * 0.34).toFixed(3)
+                        ),
+                        isPhone: true,
+                        surfaceSide: side,
+                        isDistractor: true,
+                        bbox: probeRoi.box,
+                      },
+                      expiresAt: now + 1100,
+                    });
+                    break;
+                  }
+
+                  const uni = extractUniversalImageNetObject(
+                    cats,
+                    0.10,
+                    probeRoi.isWristProbe ? 0.25 : 0.20,
+                    probeRoi.box
                   );
-
-                if (
-                  !isHardStationery &&
-                  ((surface.backScore >= 0.50 && surface.backScore >= surface.frontScore) ||
-                    surface.frontScore >= 0.52)
-                ) {
-                  const side = surface.backScore >= surface.frontScore ? 'back' : 'front';
-                  newCachedItems.push({
-                    item: {
-                      key: toObjectStorageKey('cell phone'),
-                      category: 'cell phone',
-                      labelVi: formatPhoneLabelWithSide(side, lang),
-                      confidence: Number(
-                        Math.min(0.94, 0.58 + Math.max(surface.backScore, surface.frontScore) * 0.34).toFixed(3)
-                      ),
-                      isPhone: true,
-                      surfaceSide: side,
-                      isDistractor: true,
-                      bbox: h.box,
-                    },
-                    expiresAt: now + 1100,
-                  });
-                  continue;
+                  if (uni && uni.category !== 'person') {
+                    if (probeRoi.isWristProbe && !['smartwatch', 'watch'].includes(uni.category)) {
+                      continue;
+                    }
+                    const isPhoneHit = uni.category === 'cell phone';
+                    const side = isPhoneHit ? surface.surfaceSide : undefined;
+                    newCachedItems.push({
+                      item: {
+                        key: toObjectStorageKey(uni.category),
+                        category: uni.category,
+                        labelVi: isPhoneHit
+                          ? formatPhoneLabelWithSide(side, lang)
+                          : (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
+                        confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
+                        isPhone: isPhoneHit,
+                        surfaceSide: side,
+                        isDistractor: !uni.isStudy,
+                        bbox: probeRoi.box,
+                      },
+                      expiresAt: now + 1200,
+                    });
+                  }
+                } catch {
+                  // Ignore hand classification error
                 }
-
-                const uni = extractUniversalImageNetObject(cats, 0.11, 0.24);
-                if (uni && uni.category !== 'person') {
-                  const isPhoneHit = uni.category === 'cell phone';
-                  const side = isPhoneHit ? surface.surfaceSide : undefined;
-                  newCachedItems.push({
-                    item: {
-                      key: toObjectStorageKey(uni.category),
-                      category: uni.category,
-                      labelVi: isPhoneHit
-                        ? formatPhoneLabelWithSide(side, lang)
-                        : (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
-                      confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
-                      isPhone: isPhoneHit,
-                      surfaceSide: side,
-                      isDistractor: !uni.isStudy,
-                      bbox: h.box,
-                    },
-                    expiresAt: now + 1200,
-                  });
-                }
-              } catch {
-                // Ignore hand classification error
               }
             }
 
-            // If no hand item hit yet and no COCO non-person object currently visible, probe central desk area
-            const hasCocoNonPerson = latestObjectsRef.current.some((o) => o.category !== 'person');
-            if (imageClassifierRef.current && newCachedItems.length === 0 && !hasCocoNonPerson) {
+            // Rotating sub-region probe across desk zones & upper room background (small tools + wall paintings / plants)
+            if (imageClassifierRef.current) {
+              const probeCycle = deskProbeCycleRef.current % 4;
+              deskProbeCycleRef.current = probeCycle + 1;
+              const zoneBoxes = [
+                { x: 0.18, y: 0.34, width: 0.64, height: 0.60 }, // Center desk
+                { x: 0.04, y: 0.38, width: 0.44, height: 0.56 }, // Left desk
+                { x: 0.52, y: 0.38, width: 0.44, height: 0.56 }, // Right desk
+                { x: 0.08, y: 0.04, width: 0.84, height: 0.38 }, // Upper background decor (paintings, plants, wall clock)
+              ];
+              const zBox = zoneBoxes[probeCycle];
               try {
-                const centerBox = { x: 0.18, y: 0.32, width: 0.64, height: 0.62 };
                 const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
-                  regionOfInterest: toSafeRoi(centerBox, 0),
+                  regionOfInterest: toSafeRoi(zBox, 0),
                 });
                 const cats = clsRes.classifications?.[0]?.categories || [];
-                const surface = analyzePhoneSurfaceSignals(v, centerBox);
-                const uni = extractUniversalImageNetObject(cats, 0.12, 0.25);
+                const surface = analyzePhoneSurfaceSignals(v, zBox);
+                const uni = extractUniversalImageNetObject(cats, 0.11, 0.24, zBox);
                 if (uni && uni.category !== 'person') {
                   const isPhoneHit = uni.category === 'cell phone';
                   const side = isPhoneHit ? surface.surfaceSide : undefined;
@@ -1853,13 +2096,13 @@ export function CameraView({
                       isPhone: isPhoneHit,
                       surfaceSide: side,
                       isDistractor: !uni.isStudy,
-                      bbox: centerBox,
+                      bbox: zBox,
                     },
-                    expiresAt: now + 1100,
+                    expiresAt: now + 1150,
                   });
                 }
               } catch {
-                // Ignore center probe error
+                // Ignore zone probe error
               }
             }
 
@@ -1889,25 +2132,27 @@ export function CameraView({
                   const normBox = {
                     x: Math.max(0, Math.min(1, box.originX / vw)),
                     y: Math.max(0, Math.min(1, box.originY / vh)),
-                    width: Math.max(0.02, Math.min(1, box.width / vw)),
-                    height: Math.max(0.02, Math.min(1, box.height / vh)),
+                    width: Math.max(0.012, Math.min(1, box.width / vw)),
+                    height: Math.max(0.012, Math.min(1, box.height / vh)),
                   };
 
                   const rawTopCat = normalizeObjectCategory(det.categories[0]?.categoryName || 'object');
                   const rawTopScore = Number(det.categories[0]?.score || 0);
-                  if (rawTopScore < 0.14) return null;
+                  if (rawTopScore < 0.11) return null;
 
                   let imageNetCats: { categoryName?: string; score?: number }[] | undefined;
                   if (
                     imageClassifierRef.current &&
                     rawTopCat !== 'person' &&
-                    roiChecksUsed < 3 &&
-                    (PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES.has(rawTopCat) || rawTopScore < 0.48)
+                    roiChecksUsed < 4 &&
+                    (PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES.has(rawTopCat) ||
+                      rawTopScore < 0.54 ||
+                      normBox.width * normBox.height < 0.04)
                   ) {
                     roiChecksUsed += 1;
                     try {
                       const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
-                        regionOfInterest: toSafeRoi(normBox),
+                        regionOfInterest: toSafeRoi(normBox, 0.04),
                       });
                       imageNetCats = clsRes.classifications?.[0]?.categories;
                     } catch {
@@ -1930,9 +2175,9 @@ export function CameraView({
                   const cat = normalizeObjectCategory(resolved.category);
                   const isStudy = isStudyAllowedObject(cat);
                   const isPhone = isPhoneObject(cat);
-                  if (isPhone && resolved.score < 0.22) return null;
-                  if (!isStudy && !isPhone && resolved.score < 0.26) return null;
-                  if (isStudy && resolved.score < 0.16) return null;
+                  if (isPhone && resolved.score < 0.2) return null;
+                  if (!isStudy && !isPhone && resolved.score < 0.22) return null;
+                  if (isStudy && resolved.score < 0.14) return null;
 
                   const labelVi =
                     isPhone && resolved.surfaceSide
@@ -3097,44 +3342,71 @@ export function CameraView({
                       {liveObjects.map((obj, oIdx) => {
                         const sec = ((obj.holdMs || 0) / 1000).toFixed(1);
                         const pct = Math.round(obj.confidence * 100);
+                        const isNeutralSafe =
+                          !obj.isDistractor &&
+                          (obj.objectRole === 'decor' ||
+                            obj.objectRole === 'household' ||
+                            obj.usageStatus === 'unused_background');
                         return (
                           <div
                             key={`${obj.key}-${oIdx}`}
-                            className="py-1.5 flex items-center justify-between gap-2 text-xs font-mono tabular-nums"
+                            className="py-1.5 space-y-0.5 text-xs font-mono tabular-nums"
                           >
-                            <div className="flex items-center gap-1.5 min-w-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={
+                                    !obj.isDistractor
+                                      ? isNeutralSafe
+                                        ? 'text-sky-600 dark:text-sky-400 font-bold'
+                                        : 'text-emerald-600 dark:text-emerald-400 font-bold'
+                                      : obj.triggeredDistraction || obj.isPhone
+                                        ? 'text-rose-600 dark:text-rose-400 font-bold'
+                                        : 'text-amber-600 dark:text-amber-400 font-bold'
+                                  }
+                                >
+                                  {!obj.isDistractor ? (isNeutralSafe ? '🏠' : '✓') : '⚠'}
+                                </span>
+                                <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                  {obj.labelVi}
+                                </span>
+                                <span className="text-slate-400" aria-hidden="true">·</span>
+                                <span className="text-slate-500 dark:text-slate-400">{pct}%</span>
+                              </div>
                               <span
-                                className={
+                                className={`shrink-0 text-[11px] font-semibold ${
                                   !obj.isDistractor
-                                    ? 'text-emerald-600 dark:text-emerald-400 font-bold'
+                                    ? isNeutralSafe
+                                      ? 'text-sky-600 dark:text-sky-400'
+                                      : 'text-emerald-600 dark:text-emerald-400'
                                     : obj.triggeredDistraction || obj.isPhone
-                                      ? 'text-rose-600 dark:text-rose-400 font-bold'
-                                      : 'text-amber-600 dark:text-amber-400 font-bold'
-                                }
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-amber-600 dark:text-amber-400'
+                                }`}
                               >
-                                {!obj.isDistractor ? '✓' : '⚠'}
+                                {!obj.isDistractor
+                                  ? obj.objectRole === 'decor'
+                                    ? tr(lang, 'Trang trí · An toàn', 'Decor · Safe')
+                                    : obj.objectRole === 'household'
+                                      ? tr(lang, 'Gia dụng · An toàn', 'Household · Safe')
+                                      : obj.usageStatus === 'unused_background'
+                                        ? tr(lang, 'Nền · Chưa dùng', 'Idle Background')
+                                        : tr(lang, 'Học tập · Tập trung', 'Study · Focused')
+                                  : obj.triggeredDistraction
+                                    ? tr(lang, 'MẤT TẬP TRUNG +1', 'DISTRACTED +1')
+                                    : `${sec}s / 2.0s`}
                               </span>
-                              <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                                {obj.labelVi}
-                              </span>
-                              <span className="text-slate-400" aria-hidden="true">·</span>
-                              <span className="text-slate-500 dark:text-slate-400">{pct}%</span>
                             </div>
-                            <span
-                              className={`shrink-0 text-[11px] font-semibold ${
-                                !obj.isDistractor
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : obj.triggeredDistraction || obj.isPhone
-                                    ? 'text-rose-600 dark:text-rose-400'
-                                    : 'text-amber-600 dark:text-amber-400'
-                              }`}
-                            >
-                              {!obj.isDistractor
-                                ? tr(lang, 'An toàn · Tập trung', 'Safe · Focused')
-                                : obj.triggeredDistraction
-                                  ? tr(lang, 'MẤT TẬP TRUNG +1', 'DISTRACTED +1')
-                                  : `${sec}s / 2.0s`}
-                            </span>
+                            {obj.usageVerdictVi && (
+                              <div className="text-[10.5px] font-sans text-slate-500 dark:text-slate-400 pl-5 truncate flex items-center gap-1.5">
+                                {obj.evaluatedBy === 'gemini_prompt' && (
+                                  <span className="px-1.5 py-0.2 rounded bg-blue-500/15 text-blue-600 dark:text-cyan-300 font-semibold text-[9.5px] shrink-0">
+                                    AI Prompt
+                                  </span>
+                                )}
+                                <span className="truncate">{obj.usageVerdictVi}</span>
+                              </div>
+                            )}
                           </div>
                         );
                       })}

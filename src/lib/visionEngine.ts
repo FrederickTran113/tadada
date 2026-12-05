@@ -944,7 +944,7 @@ export function drawFaceOverlay(
 ): void {
   ctx.clearRect(0, 0, width, height);
 
-  // 1. Draw YOLO / Hybrid detected objects layer (study items = SAFE · FOCUSED in emerald; distractors = 2s alert)
+  // 1. Draw YOLO / Hybrid detected objects layer (study = emerald, decor/household/unused = slate-cyan, distractor = amber/rose)
   if (opts.showObjects && detectedObjects.length > 0) {
     detectedObjects.forEach((obj) => {
       const bx = obj.bbox.x * width;
@@ -953,8 +953,16 @@ export function drawFaceOverlay(
       const bh = obj.bbox.height * height;
 
       const isTriggered = Boolean(obj.triggeredDistraction);
+      const isNeutralSafe =
+        !obj.isDistractor &&
+        (obj.objectRole === 'decor' ||
+          obj.objectRole === 'household' ||
+          obj.usageStatus === 'unused_background');
+
       ctx.strokeStyle = !obj.isDistractor
-        ? 'rgba(16, 185, 129, 0.92)'
+        ? isNeutralSafe
+          ? 'rgba(14, 165, 233, 0.86)'
+          : 'rgba(16, 185, 129, 0.92)'
         : isTriggered || obj.isPhone
           ? 'rgba(225, 29, 72, 0.95)'
           : 'rgba(217, 119, 6, 0.94)';
@@ -965,8 +973,17 @@ export function drawFaceOverlay(
       const targetMs = obj.holdTargetMs || DISTRACTOR_OBJECT_HOLD_TARGET_MS;
       const holdSec = ((obj.holdMs || 0) / 1000).toFixed(1);
       const targetSec = (targetMs / 1000).toFixed(1);
+      const safeTag =
+        obj.objectRole === 'decor'
+          ? 'Trang trí · An toàn'
+          : obj.objectRole === 'household'
+            ? 'Gia dụng · An toàn'
+            : obj.usageStatus === 'unused_background'
+              ? 'Nền · Chưa dùng'
+              : 'Học tập · Tập trung';
+
       const label = !obj.isDistractor
-        ? `✓ ${obj.labelVi} ${pct}% (An toàn · Tập trung)`
+        ? `${isNeutralSafe ? '🏠' : '✓'} ${obj.labelVi} ${pct}% (${safeTag})`
         : isTriggered
           ? `⚠ ${obj.labelVi} · MẤT TẬP TRUNG (+1)`
           : obj.holdMs && obj.holdMs > 0
@@ -985,7 +1002,9 @@ export function drawFaceOverlay(
         : Math.max(6, Math.min(width - tw - 18, bx));
       const ly = Math.max(6, by - 22);
       ctx.fillStyle = !obj.isDistractor
-        ? 'rgba(5, 150, 105, 0.90)'
+        ? isNeutralSafe
+          ? 'rgba(2, 132, 199, 0.88)'
+          : 'rgba(5, 150, 105, 0.90)'
         : isTriggered || obj.isPhone
           ? 'rgba(190, 18, 60, 0.94)'
           : 'rgba(180, 83, 9, 0.92)';
@@ -998,14 +1017,34 @@ export function drawFaceOverlay(
     });
   }
 
-  // Show active safe study items vs active distractor object name(s) directly on measurement screen
-  const activeStudyTools = detectedObjects.filter((o) => !o.isDistractor && o.category !== 'person');
+  // Show active safe study items vs decor/household vs active distractor object name(s) directly on screen
+  const activeStudyTools = detectedObjects.filter(
+    (o) =>
+      !o.isDistractor &&
+      o.category !== 'person' &&
+      o.objectRole !== 'decor' &&
+      o.objectRole !== 'household' &&
+      o.usageStatus !== 'unused_background'
+  );
+  const activeNeutralSafe = detectedObjects.filter(
+    (o) =>
+      !o.isDistractor &&
+      (o.objectRole === 'decor' ||
+        o.objectRole === 'household' ||
+        o.usageStatus === 'unused_background')
+  );
   const activeDistractors = detectedObjects.filter((o) => o.isDistractor);
-  if (activeStudyTools.length > 0 && activeDistractors.length === 0) {
+  if ((activeStudyTools.length > 0 || activeNeutralSafe.length > 0) && activeDistractors.length === 0) {
     const studyNames = Array.from(new Set(activeStudyTools.map((s) => s.labelVi)))
       .slice(0, 3)
       .join(', ');
-    const safeLabel = `✓ An toàn · Đang tập trung (${studyNames})`;
+    const neutralNames = Array.from(new Set(activeNeutralSafe.map((s) => s.labelVi)))
+      .slice(0, 2)
+      .join(', ');
+    const safeLabel =
+      activeStudyTools.length > 0
+        ? `✓ Học tập · Tập trung (${studyNames})`
+        : `🏠 Nền an toàn: ${neutralNames}`;
     ctx.save();
     if (opts.mirrored) {
       ctx.translate(width, 0);
@@ -1014,7 +1053,7 @@ export function drawFaceOverlay(
     ctx.font = '700 11.5px "DM Sans", sans-serif';
     const tw = Math.min(width - 28, ctx.measureText(safeLabel).width);
     const bx = Math.max(10, width - tw - 24);
-    ctx.fillStyle = 'rgba(5, 150, 105, 0.90)';
+    ctx.fillStyle = activeStudyTools.length > 0 ? 'rgba(5, 150, 105, 0.90)' : 'rgba(2, 132, 199, 0.88)';
     ctx.beginPath();
     ctx.roundRect(bx, 10, tw + 14, 24, 7);
     ctx.fill();
@@ -1147,10 +1186,10 @@ export function drawFaceOverlay(
             ? ' · NGÁP!'
             : '';
       const headDownTag =
-        (m.headDownHoldMs || 0) >= 400 && (m.headDownHoldMs || 0) < HEAD_DOWN_HOLD_TARGET_MS
-          ? ` · Cúi đầu ${((m.headDownHoldMs || 0) / 1000).toFixed(1)}s/10.0s`
+        (m.headDownHoldMs || 0) >= 800 && (m.headDownHoldMs || 0) < HEAD_DOWN_HOLD_TARGET_MS
+          ? ` · Cúi đầu ${Math.round((m.headDownHoldMs || 0) / 1000)}s/180s`
           : m.alertCode === 'HEAD_DOWN'
-            ? ' · CÚI ĐẦU >10s!'
+            ? ' · CÚI ĐẦU >3 PHÚT!'
             : '';
       const label = `${m.studentName} · SEI ${m.sei} (${m.distractionStreak}/5)${yawnTag}${headDownTag}`;
       ctx.font = '600 12px "DM Sans", sans-serif';

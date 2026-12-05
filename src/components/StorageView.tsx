@@ -37,6 +37,11 @@ import type {
   TeacherInvite,
 } from '../types';
 import { ALERT_LABELS, tr } from '../lib/i18n';
+import {
+  getObjectRole,
+  getPrimaryGroupLabelVi,
+  getPrimaryObjectCategoryGroup,
+} from '../lib/objectLabels';
 import { downloadFile, sessionsToCsv } from '../lib/storageClient';
 import { EmptyState, KpiCard, SectionHeader } from './DashboardPrimitives';
 import { GlassButton, GlassCard } from './GlassTouch';
@@ -118,7 +123,9 @@ export function StorageView({
   const lang = storage.settings.lang;
   const [search, setSearch] = useState('');
   const [objectSearch, setObjectSearch] = useState('');
-  const [objectFilter, setObjectFilter] = useState<'all' | 'in_frame' | 'ever_seen' | 'distractor'>('all');
+  const [objectFilter, setObjectFilter] = useState<
+    'all' | 'study_tool' | 'decor' | 'distractor' | 'in_frame'
+  >('all');
   const [editingHabit, setEditingHabit] = useState(false);
   const [newNote, setNewNote] = useState('');
   const [selectedTag, setSelectedTag] = useState<string>('');
@@ -1529,11 +1536,20 @@ export function StorageView({
           const inFrameCount = allObjects.filter((o) => o.currentlyInFrame).length;
           const phoneAlerts = allObjects.filter((o) => o.category === 'cell phone').reduce((acc, o) => acc + o.detectionCount, 0);
           const filteredObjects = allObjects.filter((o) => {
+            const group =
+              o.primaryGroup ||
+              (o.isDistractor ? 'distractor' : getPrimaryObjectCategoryGroup(o.category));
             if (objectFilter === 'in_frame' && !o.currentlyInFrame) return false;
-            if (objectFilter === 'distractor' && !o.isDistractor) return false;
+            if (objectFilter === 'study_tool' && group !== 'study_tool') return false;
+            if (objectFilter === 'decor' && group !== 'decor') return false;
+            if (objectFilter === 'distractor' && group !== 'distractor' && !o.isDistractor) return false;
             if (objectSearch.trim()) {
               const q = objectSearch.toLowerCase();
-              return o.labelVi.toLowerCase().includes(q) || o.category.toLowerCase().includes(q);
+              return (
+                o.labelVi.toLowerCase().includes(q) ||
+                o.category.toLowerCase().includes(q) ||
+                (o.botReasonVi || '').toLowerCase().includes(q)
+              );
             }
             return true;
           });
@@ -1577,16 +1593,17 @@ export function StorageView({
                       type="text"
                       value={objectSearch}
                       onChange={(e) => setObjectSearch(e.target.value)}
-                      placeholder={tr(lang, 'Tìm vật thể...', 'Search object...')}
+                      placeholder={tr(lang, 'Tìm vật thể hoặc lý do...', 'Search object or reason...')}
                       className="glass-input rounded-xl pl-9 pr-3 py-2 text-xs sm:text-sm min-h-[40px]"
                     />
                   </div>
                   {(
                     [
                       { id: 'all', label: tr(lang, 'Tất cả', 'All') },
+                      { id: 'study_tool', label: tr(lang, 'Vật dụng học tập', 'Study Tools') },
+                      { id: 'decor', label: tr(lang, 'Đồ trang trí / Gia dụng', 'Decor / Household') },
+                      { id: 'distractor', label: tr(lang, 'Vật gây mất tập trung', 'Distractors') },
                       { id: 'in_frame', label: tr(lang, 'Đang trong khung', 'In Frame Now') },
-                      { id: 'ever_seen', label: tr(lang, 'Đã từng lọt vào', 'Ever Seen') },
-                      { id: 'distractor', label: tr(lang, 'Điện thoại / Xao nhãng', 'Phone / Distractor') },
                     ] as const
                   ).map((f) => (
                     <GlassButton
@@ -1606,7 +1623,7 @@ export function StorageView({
                   <table className="w-full text-xs sm:text-sm">
                     <thead>
                       <tr className="border-b border-slate-200/70 dark:border-slate-700/60 text-slate-500 dark:text-slate-400 text-[11px] uppercase tracking-wider">
-                        <th className="py-2.5 text-left font-semibold">{tr(lang, 'Vật thể', 'Object')}</th>
+                        <th className="py-2.5 text-left font-semibold">{tr(lang, 'Vật thể & Phân loại ngữ cảnh', 'Object & Contextual Classification')}</th>
                         <th className="py-2.5 text-left font-semibold">{tr(lang, 'Trạng thái khung hình', 'Frame Status')}</th>
                         <th className="py-2.5 text-right font-semibold">{tr(lang, 'Số đợt lọt vào', 'Appearances')}</th>
                         <th className="py-2.5 text-right font-semibold">{tr(lang, 'Độ tin cậy Max', 'Peak Conf.')}</th>
@@ -1616,16 +1633,60 @@ export function StorageView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200/50 dark:divide-slate-700/40">
-                      {filteredObjects.map((obj) => (
+                      {filteredObjects.map((obj) => {
+                        const objGroup =
+                          obj.primaryGroup ||
+                          (obj.isDistractor ? 'distractor' : getPrimaryObjectCategoryGroup(obj.category));
+                        const objSubRole = obj.subRole || getObjectRole(obj.category);
+                        const subRoleLabel =
+                          objSubRole === 'decor'
+                            ? tr(lang, 'Đồ trang trí', 'Decor')
+                            : objSubRole === 'household'
+                              ? tr(lang, 'Đồ gia dụng an toàn', 'Safe Household')
+                              : objSubRole === 'ambiguous'
+                                ? tr(lang, 'Thiết bị đa năng', 'Dual-Use Tech')
+                                : objSubRole === 'study'
+                                  ? tr(lang, 'Dụng cụ học tập', 'Study Supply')
+                                  : tr(lang, 'Nhóm giải trí / xao nhãng', 'Leisure / Distractor');
+                        const groupColorClass =
+                          objGroup === 'distractor'
+                            ? 'bg-rose-500/15 border-rose-500/35 text-rose-700 dark:text-rose-300'
+                            : objGroup === 'decor'
+                              ? 'bg-sky-500/15 border-sky-500/35 text-sky-700 dark:text-sky-300'
+                              : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-700 dark:text-emerald-300';
+
+                        return (
                         <tr key={obj.id} className="hover:bg-blue-500/[0.04] transition-colors">
-                          <td className="py-2.5 pr-3">
-                            <div className="font-semibold flex items-center gap-1.5">
+                          <td className="py-2.5 pr-3 align-top">
+                            <div className="font-semibold flex flex-wrap items-center gap-1.5">
                               {obj.category === 'cell phone' && (
                                 <Smartphone className="w-3.5 h-3.5 text-rose-500 shrink-0" />
                               )}
                               <span>{obj.labelVi}</span>
                               <span className="text-[11px] font-mono text-slate-400">({obj.category})</span>
+                              <span className={`px-1.5 py-0.5 rounded-md border text-[10px] font-semibold ${groupColorClass}`}>
+                                {getPrimaryGroupLabelVi(objGroup, lang)}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded-md bg-slate-500/10 border border-slate-400/30 text-[10px] text-slate-600 dark:text-slate-300">
+                                {subRoleLabel}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                                  obj.evaluatedBy === 'gemini_prompt'
+                                    ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30'
+                                    : 'bg-slate-500/10 text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {obj.evaluatedBy === 'gemini_prompt'
+                                  ? 'AI Prompt'
+                                  : tr(lang, 'Cục bộ', 'Local')}
+                              </span>
                             </div>
+                            {obj.botReasonVi && (
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 max-w-md leading-snug">
+                                {obj.botReasonVi}
+                              </p>
+                            )}
                           </td>
                           <td className="py-2.5 pr-3">
                             {obj.currentlyInFrame ? (
@@ -1681,7 +1742,8 @@ export function StorageView({
                             )}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

@@ -21,11 +21,15 @@ import type {
   DetectedObjectRecord,
   HandwrittenNote,
   MeasurementSession,
+  ObjectEvaluationSource,
+  ObjectPrimaryGroup,
+  ObjectRole,
   StorageSnapshot,
   StudentProfile,
   TeacherInvite,
 } from '../types';
 import { db, handleFirestoreError, OperationType } from './firebaseClient';
+import { getObjectRole, getPrimaryObjectCategoryGroup } from './objectLabels';
 
 export function createDefaultSettings(): AppSettings {
   return {
@@ -425,14 +429,35 @@ export function subscribeUserStorage(
       state.objects = snap.docs
         .map((d) => {
           const raw = d.data() as Record<string, unknown>;
+          const cat = String(raw.category || 'object');
+          const primaryGroup: ObjectPrimaryGroup =
+            raw.primaryGroup === 'study_tool' || raw.primaryGroup === 'decor' || raw.primaryGroup === 'distractor'
+              ? raw.primaryGroup
+              : raw.isDistractor
+                ? 'distractor'
+                : getPrimaryObjectCategoryGroup(cat);
+          const subRole: ObjectRole =
+            raw.subRole === 'study' ||
+            raw.subRole === 'decor' ||
+            raw.subRole === 'household' ||
+            raw.subRole === 'ambiguous' ||
+            raw.subRole === 'distractor'
+              ? raw.subRole
+              : getObjectRole(cat);
+          const evaluatedBy: ObjectEvaluationSource =
+            raw.evaluatedBy === 'gemini_prompt' ? 'gemini_prompt' : 'local_context';
           return {
             id: String(raw.id || d.id),
-            category: String(raw.category || 'object'),
+            category: cat,
             labelVi: String(raw.labelVi || raw.category || 'Vật thể'),
             currentlyInFrame: Boolean(raw.currentlyInFrame),
             detectionCount: Number(raw.detectionCount || 1),
             maxConfidence: Number(raw.maxConfidence || 0),
             isDistractor: Boolean(raw.isDistractor),
+            primaryGroup,
+            subRole,
+            botReasonVi: raw.botReasonVi ? String(raw.botReasonVi) : undefined,
+            evaluatedBy,
             firstSeenAt: String(raw.firstSeenAt || ''),
             lastSeenAt: String(raw.lastSeenAt || ''),
             lastExitedAt: raw.lastExitedAt ? String(raw.lastExitedAt) : null,
@@ -681,6 +706,10 @@ export async function upsertDetectedObjectDoc(
     labelVi: string;
     confidence: number;
     isDistractor: boolean;
+    primaryGroup?: ObjectPrimaryGroup;
+    subRole?: ObjectRole;
+    botReasonVi?: string;
+    evaluatedBy?: ObjectEvaluationSource;
     incrementCount: boolean;
     currentlyInFrame: boolean;
     existing?: DetectedObjectRecord | null;
@@ -691,18 +720,36 @@ export async function upsertDetectedObjectDoc(
   const nowIso = new Date().toISOString().slice(0, 40);
   const clampedConf = Math.max(0, Math.min(1, Number(params.confidence.toFixed(3))));
   const existing = params.existing;
+  const cleanCategory = String(params.category || 'object').slice(0, 48);
+  const resolvedPrimaryGroup: ObjectPrimaryGroup =
+    params.primaryGroup ||
+    existing?.primaryGroup ||
+    (params.isDistractor ? 'distractor' : getPrimaryObjectCategoryGroup(cleanCategory));
+  const resolvedSubRole: ObjectRole =
+    params.subRole || existing?.subRole || getObjectRole(cleanCategory);
+  const resolvedReason = String(
+    params.botReasonVi ?? existing?.botReasonVi ?? ''
+  )
+    .trim()
+    .slice(0, 240);
+  const resolvedEvaluatedBy: ObjectEvaluationSource =
+    params.evaluatedBy || existing?.evaluatedBy || 'local_context';
 
   try {
     if (!existing) {
       await setDoc(doc(db, 'users', uid, 'objects', cleanId), {
         id: cleanId,
         ownerId: uid,
-        category: String(params.category || 'object').slice(0, 48),
-        labelVi: String(params.labelVi || params.category || 'Vật thể').slice(0, 64),
+        category: cleanCategory,
+        labelVi: String(params.labelVi || cleanCategory || 'Vật thể').slice(0, 64),
         currentlyInFrame: Boolean(params.currentlyInFrame),
         detectionCount: 1,
         maxConfidence: clampedConf,
         isDistractor: Boolean(params.isDistractor),
+        primaryGroup: resolvedPrimaryGroup,
+        subRole: resolvedSubRole,
+        botReasonVi: resolvedReason,
+        evaluatedBy: resolvedEvaluatedBy,
         firstSeenAt: nowIso,
         lastSeenAt: nowIso,
         lastExitedAt: params.currentlyInFrame ? '' : nowIso,
@@ -725,6 +772,10 @@ export async function upsertDetectedObjectDoc(
         detectionCount: nextCount,
         maxConfidence: nextMax,
         isDistractor: Boolean(params.isDistractor),
+        primaryGroup: resolvedPrimaryGroup,
+        subRole: resolvedSubRole,
+        botReasonVi: resolvedReason,
+        evaluatedBy: resolvedEvaluatedBy,
         lastSeenAt: nowIso,
         lastExitedAt: params.currentlyInFrame ? '' : nowIso,
         recentAppearances: nextRecent,
