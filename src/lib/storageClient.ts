@@ -41,8 +41,8 @@ export function createNewStudent(
       usualBpm: 16,
       thrGazeH: 0.23,
       thrGazeV: 0.20,
-      thrLookYaw: 24,
-      thrLookPitch: 19,
+      thrLookYaw: 35,
+      thrLookPitch: 35,
       thrPerclos: 0.18,
       preferredDistanceCm: 55,
       habitNotes: [],
@@ -132,13 +132,27 @@ export function applySessionToStudent(
   };
 }
 
+let sharedAudioCtx: AudioContext | null = null;
+
+function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
 export function playAlertBeep(level: 1 | 2 | 3 = 2): void {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getSharedAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
@@ -147,6 +161,14 @@ export function playAlertBeep(level: 1 | 2 | 3 = 2): void {
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore cleanup noise
+      }
+    };
     osc.start();
     osc.stop(ctx.currentTime + 0.24);
   } catch {

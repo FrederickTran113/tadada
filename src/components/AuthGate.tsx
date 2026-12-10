@@ -101,7 +101,7 @@ export function AuthGate({
               <Activity className="w-4 h-4 text-blue-600 dark:text-cyan-400" />
               <div className="text-xs font-bold">Chỉ số SEI & 478 điểm mặt</div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                EAR, MAR, Gaze, PERCLOS, cúi đầu &gt;10s và nhận diện vật gây xao nhãng YOLO.
+                EAR, MAR, Gaze, PERCLOS, cúi đầu &gt;3 phút và nhận diện vật gây xao nhãng YOLO.
               </p>
             </div>
             <div className="glass-subtle rounded-2xl p-4 space-y-2">

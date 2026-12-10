@@ -6,11 +6,37 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  onSnapshotsInSync,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createPersistentFirestore(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createPersistentFirestore();
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -87,3 +113,56 @@ export async function signInWithGoogle(): Promise<User> {
 export async function signOutGoogle(): Promise<void> {
   await signOut(auth);
 }
+
+export interface NetworkSyncState {
+  online: boolean;
+  snapshotsSynced: boolean;
+}
+
+export function subscribeNetworkAndSyncStatus(
+  onUpdate: (state: NetworkSyncState) => void
+): () => void {
+  let online = typeof navigator !== 'undefined' ? navigator.onLine : true;
+  let snapshotsSynced = online;
+
+  const notify = () => {
+    onUpdate({ online, snapshotsSynced });
+  };
+
+  const handleOnline = () => {
+    online = true;
+    snapshotsSynced = false;
+    notify();
+  };
+  const handleOffline = () => {
+    online = false;
+    snapshotsSynced = false;
+    notify();
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+  }
+
+  let unsubSnapshots: (() => void) | null = null;
+  try {
+    unsubSnapshots = onSnapshotsInSync(db, () => {
+      snapshotsSynced = online;
+      notify();
+    });
+  } catch {
+    snapshotsSynced = online;
+  }
+
+  notify();
+
+  return () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    }
+    unsubSnapshots?.();
+  };
+}
+

@@ -1,6 +1,13 @@
 import type { ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import type { LucideIcon } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  RefreshCw,
+  WifiOff,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import { GlassCard } from './GlassTouch';
 
 export type KpiTone = 'primary' | 'cyan' | 'purple' | 'success' | 'warning' | 'danger' | 'neutral';
@@ -165,6 +172,122 @@ export function EmptyState({
   );
 }
 
+export function OnlineSyncBadge({
+  online,
+  snapshotsSynced,
+  syncing,
+  onSync,
+  lang,
+}: {
+  online: boolean;
+  snapshotsSynced: boolean;
+  syncing: boolean;
+  onSync: () => void;
+  lang: 'vi' | 'en';
+}) {
+  const statusLabel = !online
+    ? lang === 'en'
+      ? 'Offline Cache'
+      : 'Đang mất mạng'
+    : syncing || !snapshotsSynced
+      ? lang === 'en'
+        ? 'Syncing...'
+        : 'Đang đồng bộ'
+      : lang === 'en'
+        ? 'Cloud OK'
+        : 'Cloud OK';
+
+  return (
+    <button
+      type="button"
+      onClick={onSync}
+      disabled={syncing || !online}
+      title={
+        !online
+          ? lang === 'en'
+            ? 'Working offline with local IndexedDB cache; changes will sync once back online.'
+            : 'Đang lưu tạm vào bộ nhớ cục bộ; tự đồng bộ khi có mạng.'
+          : lang === 'en'
+            ? 'Sync Cloud Storage'
+            : 'Đồng bộ Cloud Storage'
+      }
+      aria-label={statusLabel}
+      className={`inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl glass-subtle text-xs font-medium transition-colors cursor-pointer ${
+        !online
+          ? 'text-amber-700 dark:text-amber-300 border-amber-400/50'
+          : 'text-slate-600 dark:text-slate-300 hover:border-blue-500/35'
+      }`}
+    >
+      {!online ? (
+        <WifiOff className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+      ) : (
+        <RefreshCw
+          className={`w-3.5 h-3.5 shrink-0 ${
+            syncing || !snapshotsSynced ? 'text-blue-500 animate-spin' : 'text-emerald-500'
+          }`}
+        />
+      )}
+      <span className="hidden xl:inline tabular-nums">{statusLabel}</span>
+    </button>
+  );
+}
+
+export interface UiToastNotice {
+  id: number;
+  tone: 'success' | 'error' | 'info';
+  message: string;
+}
+
+export function StatusToastBanner({
+  notice,
+  onDismiss,
+}: {
+  notice: UiToastNotice | null;
+  onDismiss: () => void;
+}) {
+  const reduced = useReducedMotion();
+
+  return (
+    <AnimatePresence>
+      {notice && (
+        <motion.div
+          key={notice.id}
+          initial={reduced ? false : { opacity: 0, y: 18, scale: 0.97 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={reduced ? undefined : { opacity: 0, y: 14, scale: 0.97 }}
+          transition={{ duration: 0.18 }}
+          className={`fixed bottom-20 lg:bottom-5 right-4 left-4 sm:left-auto sm:max-w-sm z-50 glass-panel rounded-2xl px-4 py-3 shadow-xl no-print border ${
+            notice.tone === 'error'
+              ? 'border-rose-400/70 bg-rose-50/95 dark:bg-rose-950/90'
+              : notice.tone === 'success'
+                ? 'border-emerald-400/70 bg-emerald-50/95 dark:bg-emerald-950/90'
+                : 'border-blue-400/60'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            {notice.tone === 'error' ? (
+              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            )}
+            <p className="flex-1 text-xs font-medium text-slate-900 dark:text-slate-100 leading-snug">
+              {notice.message}
+            </p>
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Close notification"
+              className="p-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
 export function ModalShell({
   open,
   onClose,
@@ -230,3 +353,4 @@ export function SkeletonView({ label }: { label?: string }) {
     </div>
   );
 }
+

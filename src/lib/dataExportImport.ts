@@ -1,4 +1,5 @@
 import type { StorageSnapshot, StudentProfile, MeasurementSession, AlertRecord } from '../types';
+import { escapeCsvCell, parseCsvRows } from './csvUtils';
 
 /**
  * Helper to export data to a CSV file with UTF-8 BOM so Excel opens Vietnamese characters correctly.
@@ -22,11 +23,11 @@ export function downloadCsvFile(filename: string, csvContent: string) {
 export function exportStudentsCsv(students: StudentProfile[]) {
   const headers = ['ID', 'Ho ten', 'Nam sinh', 'Gioi tinh', 'Lop', 'So phien do', 'SEI trung binh', 'Tong xao nhang', 'So canh bao'];
   const rows = students.map((s) => [
-    s.id,
-    `"${s.name.replace(/"/g, '""')}"`,
+    escapeCsvCell(s.id),
+    escapeCsvCell(s.name),
     s.birthYear,
-    s.gender,
-    `"${s.className.replace(/"/g, '""')}"`,
+    escapeCsvCell(s.gender),
+    escapeCsvCell(s.className),
     s.stats.sessions,
     s.stats.avgSei,
     s.stats.totalDistractions,
@@ -42,12 +43,12 @@ export function exportStudentsCsv(students: StudentProfile[]) {
 export function exportSessionsCsv(sessions: MeasurementSession[]) {
   const headers = ['ID Phien', 'ID Hoc sinh', 'Ten hoc sinh', 'Lop', 'Bat dau', 'Ket thuc', 'SEI trung binh', 'Xao nhang trong phien', 'Canh bao'];
   const rows = sessions.map((sess) => [
-    sess.id,
-    sess.studentId,
-    `"${sess.studentName.replace(/"/g, '""')}"`,
-    `"${sess.className.replace(/"/g, '""')}"`,
-    sess.startedAt,
-    sess.endedAt || '',
+    escapeCsvCell(sess.id),
+    escapeCsvCell(sess.studentId),
+    escapeCsvCell(sess.studentName),
+    escapeCsvCell(sess.className),
+    escapeCsvCell(sess.startedAt),
+    escapeCsvCell(sess.endedAt || ''),
     sess.avgSei,
     sess.distractionsInSession,
     sess.alertsTriggered,
@@ -62,13 +63,13 @@ export function exportSessionsCsv(sessions: MeasurementSession[]) {
 export function exportAlertsCsv(alerts: AlertRecord[]) {
   const headers = ['ID Canh bao', 'ID Hoc sinh', 'Ten hoc sinh', 'Loai', 'Muc do', 'Noi dung', 'Thoi gian', 'Da xem'];
   const rows = alerts.map((a) => [
-    a.id,
-    a.studentId,
-    `"${a.studentName.replace(/"/g, '""')}"`,
-    a.type,
+    escapeCsvCell(a.id),
+    escapeCsvCell(a.studentId),
+    escapeCsvCell(a.studentName),
+    escapeCsvCell(a.type),
     a.level,
-    `"${a.message.replace(/"/g, '""')}"`,
-    a.timestamp,
+    escapeCsvCell(a.message),
+    escapeCsvCell(a.timestamp),
     a.seen ? 'Co' : 'Khong',
   ]);
   const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
@@ -130,16 +131,16 @@ export async function parseAndMergeUploadedFile(file: File, currentStorage: Stor
     }
   }
 
-  // Handle CSV import
-  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length < 2) {
+  // Handle RFC-4180 CSV import
+  const rows = parseCsvRows(text);
+  if (rows.length < 2) {
     throw new Error('File CSV không có dữ liệu hợp lệ');
   }
 
-  const headerLine = lines[0].toLowerCase();
+  const headerLine = rows[0].join(',').toLowerCase();
   if (headerLine.includes('ho ten') || headerLine.includes('name')) {
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(',').map((c) => c.replace(/^"|"$/g, '').trim());
+    for (let i = 1; i < rows.length; i++) {
+      const cols = rows[i];
       if (cols.length >= 2 && cols[1]) {
         const name = cols[1];
         const exists = next.students.find((s) => s.name.toLowerCase() === name.toLowerCase());
@@ -148,7 +149,7 @@ export async function parseAndMergeUploadedFile(file: File, currentStorage: Stor
             id: `ST_${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
             name,
             birthYear: parseInt(cols[2]) || 2012,
-            gender: (cols[3] as any) || 'Nam',
+            gender: cols[3] === 'Nam' || cols[3] === 'Nữ' ? cols[3] : 'Khác',
             className: cols[4] || 'Lớp 6A',
             consent: { granted: true, note: 'Imported from CSV', updatedAt: new Date().toISOString() },
             faceSignatures: [],
@@ -162,8 +163,8 @@ export async function parseAndMergeUploadedFile(file: File, currentStorage: Stor
               usualBpm: 15,
               thrGazeH: 0.25,
               thrGazeV: 0.25,
-              thrLookYaw: 22,
-              thrLookPitch: 20,
+              thrLookYaw: 35,
+              thrLookPitch: 35,
               thrPerclos: 0.15,
               preferredDistanceCm: 50,
               habitNotes: ['Nhập từ file CSV'],
@@ -188,8 +189,8 @@ export async function parseAndMergeUploadedFile(file: File, currentStorage: Stor
       }
     }
   } else if (headerLine.includes('phien') || headerLine.includes('session')) {
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(',').map((c) => c.replace(/^"|"$/g, '').trim());
+    for (let i = 1; i < rows.length; i++) {
+      const cols = rows[i];
       if (cols.length >= 3) {
         const sid = cols[0] || `SESS_${Math.random().toString(36).slice(2, 8)}`;
         if (!next.sessions.find((s) => s.id === sid)) {
@@ -221,8 +222,8 @@ export async function parseAndMergeUploadedFile(file: File, currentStorage: Stor
       }
     }
   } else {
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(',').map((c) => c.replace(/^"|"$/g, '').trim());
+    for (let i = 1; i < rows.length; i++) {
+      const cols = rows[i];
       if (cols.length >= 4) {
         const alertId = `ALT_${Math.random().toString(36).slice(2, 8)}`;
         next.alerts.push({

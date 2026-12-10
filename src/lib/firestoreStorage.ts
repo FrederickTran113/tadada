@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -49,7 +50,7 @@ export function createDefaultSettings(): AppSettings {
     camera: {
       delegate: 'GPU',
       resolution: 'auto',
-      maxFaces: 4,
+      maxFaces: 6,
       scanRate: 2,
       sensitivity: 1,
       autoId: true,
@@ -104,8 +105,8 @@ function serializeStudent(uid: string, s: StudentProfile, isCreate: boolean) {
       usualBpm: Number(s.habitBaseline.usualBpm ?? 16),
       thrGazeH: Number(s.habitBaseline.thrGazeH ?? 0.23),
       thrGazeV: Number(s.habitBaseline.thrGazeV ?? 0.20),
-      thrLookYaw: Number(s.habitBaseline.thrLookYaw ?? 24),
-      thrLookPitch: Number(s.habitBaseline.thrLookPitch ?? 19),
+      thrLookYaw: Number(s.habitBaseline.thrLookYaw ?? 35),
+      thrLookPitch: Number(s.habitBaseline.thrLookPitch ?? 35),
       thrPerclos: Number(s.habitBaseline.thrPerclos ?? 0.18),
       preferredDistanceCm: Number(s.habitBaseline.preferredDistanceCm ?? 55),
       habitNotes: (s.habitBaseline.habitNotes || []).slice(0, 30).map((n) => String(n).slice(0, 240)),
@@ -172,8 +173,8 @@ function deserializeStudent(raw: Record<string, unknown>): StudentProfile {
       usualBpm: Number(rawHabit.usualBpm ?? 16),
       thrGazeH: Number(rawHabit.thrGazeH ?? 0.23),
       thrGazeV: Number(rawHabit.thrGazeV ?? 0.20),
-      thrLookYaw: Number(rawHabit.thrLookYaw ?? 24),
-      thrLookPitch: Number(rawHabit.thrLookPitch ?? 19),
+      thrLookYaw: Number(rawHabit.thrLookYaw ?? 35),
+      thrLookPitch: Number(rawHabit.thrLookPitch ?? 35),
       thrPerclos: Number(rawHabit.thrPerclos ?? 0.18),
       preferredDistanceCm: Number(rawHabit.preferredDistanceCm ?? 55),
       habitNotes: Array.isArray(rawHabit.habitNotes) ? (rawHabit.habitNotes as string[]) : [],
@@ -291,7 +292,7 @@ export function subscribeUserStorage(
 
   const studentsPath = `users/${uid}/students`;
   const unsubStudents = onSnapshot(
-    query(collection(db, 'users', uid, 'students'), where('ownerId', '==', uid)),
+    query(collection(db, 'users', uid, 'students'), where('ownerId', '==', uid), limit(200)),
     (snap) => {
       state.students = snap.docs.map((d) => deserializeStudent(d.data() as Record<string, unknown>));
       studentsLoaded = true;
@@ -308,7 +309,7 @@ export function subscribeUserStorage(
 
   const sessionsPath = `users/${uid}/sessions`;
   const unsubSessions = onSnapshot(
-    query(collection(db, 'users', uid, 'sessions'), where('ownerId', '==', uid)),
+    query(collection(db, 'users', uid, 'sessions'), where('ownerId', '==', uid), limit(250)),
     (snap) => {
       state.sessions = snap.docs
         .map((d) => {
@@ -353,7 +354,7 @@ export function subscribeUserStorage(
 
   const alertsPath = `users/${uid}/alerts`;
   const unsubAlerts = onSnapshot(
-    query(collection(db, 'users', uid, 'alerts'), where('ownerId', '==', uid)),
+    query(collection(db, 'users', uid, 'alerts'), where('ownerId', '==', uid), limit(250)),
     (snap) => {
       state.alerts = snap.docs
         .map((d) => {
@@ -386,7 +387,7 @@ export function subscribeUserStorage(
 
   const analysesPath = `users/${uid}/analyses`;
   const unsubAnalyses = onSnapshot(
-    query(collection(db, 'users', uid, 'analyses'), where('ownerId', '==', uid)),
+    query(collection(db, 'users', uid, 'analyses'), where('ownerId', '==', uid), limit(60)),
     (snap) => {
       state.analyses = snap.docs
         .map((d) => {
@@ -424,7 +425,7 @@ export function subscribeUserStorage(
 
   const objectsPath = `users/${uid}/objects`;
   const unsubObjects = onSnapshot(
-    query(collection(db, 'users', uid, 'objects'), where('ownerId', '==', uid)),
+    query(collection(db, 'users', uid, 'objects'), where('ownerId', '==', uid), limit(150)),
     (snap) => {
       state.objects = snap.docs
         .map((d) => {

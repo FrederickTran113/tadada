@@ -1,8 +1,15 @@
-import type { ObjectPrimaryGroup, ObjectRole } from '../types';
+import type {
+  DeviceClassificationStatus,
+  FineGrainedDeviceClass,
+  ObjectPrimaryGroup,
+  ObjectRole,
+} from '../types';
 import type { PhoneSurfaceAnalysis, PhoneSurfaceSide } from './phoneSurfaceAnalyzer';
+import type { PenPencilAnalysis } from './penPencilAnalyzer';
 
 const COCO_VI_LABELS: Record<string, string> = {
   person: 'Người',
+  'unknown electronic device': 'Thiết bị điện tử chưa xác định',
   // Study items (Dụng cụ học tập)
   pen: 'Bút bi',
   pencil: 'Bút chì',
@@ -36,7 +43,7 @@ const COCO_VI_LABELS: Record<string, string> = {
   'modeling clay': 'Đất nặn',
   laptop: 'Laptop',
   tablet: 'Máy tính bảng',
-  calculator: 'Máy tính khoa học',
+  calculator: 'Máy tính cầm tay',
   'usb drive': 'USB',
   mouse: 'Chuột máy tính',
   keyboard: 'Bàn phím',
@@ -85,7 +92,7 @@ const COCO_VI_LABELS: Record<string, string> = {
   smartwatch: 'Đồng hồ thông minh',
   watch: 'Đồng hồ thông minh',
   'music player': 'Máy nghe nhạc',
-  'rubik cube': 'Khối Rubik',
+  'rubik cube': 'Khối Rubik (Đồ chơi)',
   'toy car': 'Xe đồ chơi',
   'toy figure': 'Mô hình đồ chơi',
   'fidget spinner': 'Con quay Fidget',
@@ -152,6 +159,8 @@ const IMAGENET_EXTRA_VI: Record<string, { category: string; labelVi: string }> =
   frame: { category: 'painting', labelVi: 'Bức tranh' },
   jigsaw: { category: 'puzzle toy', labelVi: 'Đồ chơi xếp hình' },
   'jigsaw puzzle': { category: 'puzzle toy', labelVi: 'Đồ chơi xếp hình' },
+  rubik: { category: 'rubik cube', labelVi: 'Khối Rubik (Đồ chơi)' },
+  'rubik cube': { category: 'rubik cube', labelVi: 'Khối Rubik (Đồ chơi)' },
   candle: { category: 'candle', labelVi: 'Nến trang trí' },
 
   // Household items
@@ -194,7 +203,12 @@ const IMAGENET_EXTRA_VI: Record<string, { category: string; labelVi: string }> =
   bookcase: { category: 'book', labelVi: 'Sách giáo khoa' },
   envelope: { category: 'paper', labelVi: 'Giấy trắng' },
   'crossword puzzle': { category: 'workbook', labelVi: 'Sách bài tập' },
-  abacus: { category: 'calculator', labelVi: 'Máy tính khoa học' },
+  calculator: { category: 'calculator', labelVi: 'Máy tính cầm tay' },
+  'pocket calculator': { category: 'calculator', labelVi: 'Máy tính cầm tay' },
+  'hand calculator': { category: 'calculator', labelVi: 'Máy tính cầm tay' },
+  'scientific calculator': { category: 'calculator', labelVi: 'Máy tính cầm tay' },
+  'adding machine': { category: 'calculator', labelVi: 'Máy tính cầm tay' },
+  abacus: { category: 'calculator', labelVi: 'Máy tính cầm tay' },
   paintbrush: { category: 'colored pencil', labelVi: 'Bút lông / Cọ vẽ' },
   'desktop computer': { category: 'computer', labelVi: 'Máy tính' },
   monitor: { category: 'monitor', labelVi: 'Màn hình máy tính' },
@@ -310,9 +324,13 @@ export const STUDY_TOOL_CATEGORIES = new Set([
 ]);
 
 /**
- * 2. Dual-Purpose Tech Devices evaluated by Background Bot context (Laptop, Máy tính bảng)
+ * 2. Dual-Purpose Tech Devices evaluated by Background Bot context (Laptop, Máy tính bảng, Thiết bị chưa rõ)
  */
-export const AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES = new Set(['laptop', 'tablet']);
+export const AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES = new Set([
+  'laptop',
+  'tablet',
+  'unknown electronic device',
+]);
 
 /**
  * 3. Background Decor (Đồ trang trí -> KHÔNG phải vật gây mất tập trung)
@@ -435,6 +453,7 @@ export const PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES = new Set([
   'bowl',
   'car',
   'truck',
+  'keyboard',
   'teddy bear',
   'potted plant',
   'vase',
@@ -493,10 +512,21 @@ const IMAGENET_PEN_AFFINITY_CLUES = new Set([
   'screwdriver',
 ]);
 
+const IMAGENET_CALCULATOR_CLUES = new Set([
+  'calculator',
+  'pocket calculator',
+  'hand calculator',
+  'scientific calculator',
+  'adding machine',
+  'abacus',
+  'slide rule',
+]);
+
 const IMAGENET_FRONT_PHONE_CLUES = new Set([
   'cellular telephone',
   'dial telephone',
   'pay-phone',
+  'ipod',
 ]);
 
 const IMAGENET_REAR_PHONE_CLUES = new Set([
@@ -513,6 +543,19 @@ const IMAGENET_REAR_PHONE_CLUES = new Set([
   'lighter',
   'digital clock',
   'soap dispenser',
+]);
+
+const IMAGENET_RUBIK_CLUES = new Set([
+  'jigsaw puzzle',
+  'jigsaw',
+  'combination lock',
+  'pinwheel',
+  'padlock',
+  'crate',
+  'carton',
+  'abacus',
+  'traffic light',
+  'digital clock',
 ]);
 
 export const PRIMARY_GROUP_LABELS: Record<ObjectPrimaryGroup, { vi: string; en: string }> = {
@@ -614,7 +657,7 @@ export function buildObjectClassifierPromptGuide(): string {
   return [
     'Phân loại 3 nhóm chính trong FocusChange AI:',
     '1) study_tool (Vật dụng học tập):',
-    '   - Dụng cụ học tập cốt lõi (subRole=study): Bút bi, Bút chì, Bút lông, Cục tẩy, Đồ gọt bút chì, Bút màu, Bút nhớ dòng, Bút xóa, Thước kẻ, Sách giáo khoa, Vở ghi, Giấy trắng, Từ điển, Sách bài tập, Thẻ học tập, Compa, Thước đo góc, Ê ke, Bộ thước hình học, Máy tính, Thước vẽ hình, Kéo, Keo dán, Băng dính, Dập ghim, Kẹp giấy, Hộp bút, Ba lô, Bộ dụng cụ học tập, Đất nặn, Máy tính khoa học, USB, Chuột máy tính.',
+    '   - Dụng cụ học tập cốt lõi (subRole=study): Bút bi, Bút chì, Bút lông, Cục tẩy, Đồ gọt bút chì, Bút màu, Bút nhớ dòng, Bút xóa, Thước kẻ, Sách giáo khoa, Vở ghi, Giấy trắng, Từ điển, Sách bài tập, Thẻ học tập, Compa, Thước đo góc, Ê ke, Bộ thước hình học, Máy tính, Thước vẽ hình, Kéo, Keo dán, Băng dính, Dập ghim, Kẹp giấy, Hộp bút, Ba lô, Bộ dụng cụ học tập, Đất nặn, Máy tính cầm tay, USB, Chuột máy tính.',
     '   - Thiết bị đa năng (subRole=ambiguous): Laptop, Máy tính bảng — là study_tool khi học sinh đang học/ghi chép hoặc đặt cạnh sách vở; chỉ chuyển thành distractor nếu cầm ngang/đưa sát mặt để giải trí và không có dụng cụ học tập xung quanh.',
     '2) decor (Đồ trang trí / Gia dụng an toàn):',
     '   - Đồ trang trí (subRole=decor): Chậu cây, Bức tranh, Lọ hoa, Nến trang trí — luôn an toàn nền.',
@@ -882,18 +925,25 @@ export function resolveHybridObjectCategory(params: {
   imageNetCategories?: { categoryName?: string; score?: number }[];
   nearHandPinch?: boolean;
   phoneSurface?: PhoneSurfaceAnalysis;
+  penPencilAnalysis?: PenPencilAnalysis;
 }): {
   category: string;
   score: number;
+  detectionConfidence: number;
+  classificationConfidence: number;
+  fineGrainedClass: FineGrainedDeviceClass;
+  classificationStatus: DeviceClassificationStatus;
+  visualEvidence: string[];
   surfaceSide?: PhoneSurfaceSide;
   labelViOverride?: string;
   reclassifiedFrom?: string;
 } | null {
-  const { cocoCategories, normBox, imageNetCategories, nearHandPinch = false, phoneSurface } = params;
+  const { cocoCategories, normBox, imageNetCategories, nearHandPinch = false, phoneSurface, penPencilAnalysis } = params;
   const picked = pickBestObjectCategory(cocoCategories, normBox);
   if (!picked) return null;
 
   let cocoCat = normalizeObjectCategory(picked.category);
+  const detConf = Number(picked.score.toFixed(3));
   const aspect = normBox.width / Math.max(0.01, normBox.height);
   const area = normBox.width * normBox.height;
   const isSlenderShape = aspect >= 1.9 || aspect <= 0.48;
@@ -910,29 +960,97 @@ export function resolveHybridObjectCategory(params: {
   const rawCocoPhoneScore = Number(rawCocoPhoneCat?.score || 0);
 
   const imgCats = imageNetCategories || [];
+  const calcSurfaceScore = phoneSurface?.calculatorScore || 0;
+  const skinDominated = (phoneSurface?.skinRatio ?? 0) >= 0.42;
+  let hasExplicitCalcImg = false;
+  let calcImgScore = 0;
   let hasFrontImgPhone = false;
   let frontImgPhoneScore = 0;
   let hasRearImgPhone = false;
   let rearImgPhoneScore = 0;
+  let hasRubikImgClue = false;
+  let rubikImgScore = 0;
 
   for (const c of imgCats.slice(0, 6)) {
     const nm = normalizeObjectCategory(c.categoryName || '').replace(/_/g, ' ').split(',')[0].trim();
     const sc = Number(c.score || 0);
-    if (IMAGENET_FRONT_PHONE_CLUES.has(nm) && sc >= 0.08) {
+    if (
+      (IMAGENET_CALCULATOR_CLUES.has(nm) || nm.includes('calculator')) &&
+      ((sc >= 0.16 && !skinDominated) || (sc >= 0.10 && calcSurfaceScore >= 0.44))
+    ) {
+      hasExplicitCalcImg = true;
+      calcImgScore = Math.max(calcImgScore, sc);
+    }
+    if (IMAGENET_FRONT_PHONE_CLUES.has(nm) && sc >= 0.10) {
       hasFrontImgPhone = true;
       frontImgPhoneScore = Math.max(frontImgPhoneScore, sc);
     }
-    if (IMAGENET_REAR_PHONE_CLUES.has(nm) && sc >= 0.08) {
+    if (IMAGENET_REAR_PHONE_CLUES.has(nm) && sc >= 0.10) {
       hasRearImgPhone = true;
       rearImgPhoneScore = Math.max(rearImgPhoneScore, sc);
     }
+    if ((IMAGENET_RUBIK_CLUES.has(nm) || nm.includes('rubik')) && sc >= 0.09) {
+      hasRubikImgClue = true;
+      rubikImgScore = Math.max(rubikImgScore, sc);
+    }
   }
 
-  // 1. Protect genuine study stationery (including small erasers, sharpeners, USBs, rulers, pencil cases)
-  const studyMatch = imgCats.length > 0 ? extractStudyItemFromImageNet(imgCats, confusable ? 0.08 : 0.12) : null;
+  // 0.5 Fine-Grained Rubik's Cube (Đồ chơi) detector before ball/clock/phone/calc heuristics
+  const rubikScore = phoneSurface?.rubikScore || 0;
+  const rubikConfusableCoco = new Set([
+    'sports ball',
+    'clock',
+    'orange',
+    'apple',
+    'book',
+    'remote',
+    'cell phone',
+    'handbag',
+    'suitcase',
+    'cup',
+    'tv',
+    'teddy bear',
+  ]);
+  const isRubikCandidate =
+    !skinDominated &&
+    (rubikScore >= 0.44 ||
+      (rubikScore >= 0.34 && (rubikConfusableCoco.has(cocoCat) || hasRubikImgClue || nearHandPinch)));
+
+  if (
+    isRubikCandidate &&
+    !hasExplicitCalcImg &&
+    !hasFrontImgPhone &&
+    rubikScore >= Math.max(calcSurfaceScore, phoneSurface?.frontScore || 0) - 0.08
+  ) {
+    const clsConf = Number(
+      Math.min(0.96, Math.max(detConf, 0.54 + rubikScore * 0.38 + (hasRubikImgClue ? rubikImgScore * 0.2 : 0))).toFixed(3)
+    );
+    const evidence = Array.from(
+      new Set([
+        ...(phoneSurface?.visualEvidence || []).filter((e) => e !== 'insufficient_surface_detail'),
+        ...(hasRubikImgClue ? ['imagenet_cube_puzzle_clue'] : []),
+      ])
+    );
+    if (evidence.length === 0) evidence.push('rubik_multi_hue_clusters');
+    return {
+      category: 'rubik cube',
+      labelViOverride: 'Khối Rubik (Đồ chơi)',
+      score: clsConf,
+      detectionConfidence: detConf,
+      classificationConfidence: clsConf,
+      fineGrainedClass: 'OTHER_OBJECT',
+      classificationStatus: 'CONFIRMED',
+      visualEvidence: evidence,
+      reclassifiedFrom: cocoCat !== 'rubik cube' ? cocoCat : undefined,
+    };
+  }
+
+  // 1. Protect genuine study stationery (erasers, sharpeners, USBs, rulers, pencil cases, pens, pencils)
+  const studyMatch = imgCats.length > 0 ? extractStudyItemFromImageNet(imgCats, confusable ? 0.09 : 0.14) : null;
   const isHardStationery =
     studyMatch &&
-    STUDY_TOOL_CATEGORIES.has(studyMatch.category);
+    STUDY_TOOL_CATEGORIES.has(studyMatch.category) &&
+    studyMatch.category !== 'calculator';
 
   if (
     isHardStationery &&
@@ -941,70 +1059,188 @@ export function resolveHybridObjectCategory(params: {
     rawCocoPhoneScore < 0.58 &&
     frontImgPhoneScore < 0.34
   ) {
+    const clsConf = Number(Math.max(detConf, Math.min(0.95, studyMatch.score * 1.45 + 0.38)).toFixed(3));
     return {
       category: studyMatch.category,
-      score: Number(Math.max(picked.score, Math.min(0.95, studyMatch.score * 1.45 + 0.38)).toFixed(3)),
+      score: clsConf,
+      detectionConfidence: detConf,
+      classificationConfidence: clsConf,
+      fineGrainedClass: 'OTHER_OBJECT',
+      classificationStatus: 'CONFIRMED',
+      visualEvidence: [`imagenet_study_match:${studyMatch.category}`],
       reclassifiedFrom: cocoCat !== studyMatch.category ? cocoCat : undefined,
     };
   }
 
-  // 2. Dual-Sided Phone Recognition (Front Screen OR Back Camera Island / Protective Case)
+  // 2. Fine-Grained Handheld Calculator vs Smartphone Classification (Level 1-4 Visual Evidence)
   const backScore = phoneSurface?.backScore || 0;
   const frontScore = phoneSurface?.frontScore || 0;
-  const phoneAspect = phoneSurface?.isPhoneAspect ?? (aspect >= 0.32 && aspect <= 0.88);
+  const phoneAspect = phoneSurface?.isPhoneAspect ?? (aspect >= 0.30 && aspect <= 0.88);
+  const calcAspect = phoneSurface?.isCalculatorAspect ?? (aspect >= 0.28 && aspect <= 2.60);
+  const surfaceEvidence = phoneSurface?.visualEvidence || [];
 
-  if (
-    rawCocoPhoneScore >= 0.14 &&
-    phoneAspect &&
-    (rawCocoPhoneScore >= 0.32 ||
-      hasFrontImgPhone ||
-      hasRearImgPhone ||
-      frontScore >= 0.38 ||
-      backScore >= 0.40 ||
-      nearHandPinch)
-  ) {
-    let side: PhoneSurfaceSide = phoneSurface?.surfaceSide || 'unknown';
-    if (side === 'unknown') {
-      if (hasRearImgPhone && backScore >= 0.25) side = 'back';
-      else if (hasFrontImgPhone || frontScore >= 0.34) side = 'front';
+  const calcEvidenceScore = Math.min(
+    0.96,
+    calcSurfaceScore +
+      (hasExplicitCalcImg ? Math.max(0.42, calcImgScore * 1.15) : 0) +
+      (cocoCat === 'calculator' ? 0.55 : 0)
+  );
+  const frontPhoneEvidenceScore = Math.min(
+    0.96,
+    frontScore + (hasFrontImgPhone ? Math.max(0.28, frontImgPhoneScore * 0.65) : 0)
+  );
+  const backPhoneEvidenceScore = Math.min(
+    0.96,
+    backScore + (hasRearImgPhone ? Math.max(0.24, rearImgPhoneScore * 0.55) : 0)
+  );
+  const maxPhoneSurfaceEv = Math.max(frontPhoneEvidenceScore, backPhoneEvidenceScore);
+
+  const isHandheldElectronicCandidate =
+    !skinDominated &&
+    (cocoCat === 'calculator' ||
+      cocoCat === 'cell phone' ||
+      rawCocoPhoneScore >= 0.16 ||
+      (cocoCat === 'remote' && calcAspect) ||
+      (cocoCat === 'keyboard' && area <= 0.24) ||
+      (calcSurfaceScore >= 0.52 && calcAspect) ||
+      (hasExplicitCalcImg && calcImgScore >= 0.24));
+
+  if (isHandheldElectronicCandidate && (phoneAspect || calcAspect)) {
+    // A. Confirmed Handheld Calculator (multi-axis physical keypad + compact LCD or explicit calculator clues)
+    if (
+      cocoCat === 'calculator' ||
+      (hasExplicitCalcImg && (calcImgScore >= 0.26 || calcSurfaceScore >= 0.44)) ||
+      (calcEvidenceScore >= 0.50 &&
+        calcEvidenceScore >= maxPhoneSurfaceEv + 0.06 &&
+        !hasFrontImgPhone)
+    ) {
+      const evidence = Array.from(
+        new Set([
+          ...(calcSurfaceScore >= 0.32 ? surfaceEvidence : []),
+          ...(hasExplicitCalcImg ? ['imagenet_calculator_feature'] : []),
+        ])
+      );
+      if (evidence.length === 0) evidence.push('physical_keypad_grid');
+      const clsConf = Number(Math.min(0.96, Math.max(0.64, calcEvidenceScore)).toFixed(3));
+      return {
+        category: 'calculator',
+        labelViOverride: 'Máy tính cầm tay',
+        score: clsConf,
+        detectionConfidence: detConf,
+        classificationConfidence: clsConf,
+        fineGrainedClass: 'HANDHELD_CALCULATOR',
+        classificationStatus: clsConf >= 0.62 ? 'CONFIRMED' : 'UNCERTAIN',
+        visualEvidence: evidence,
+        reclassifiedFrom: cocoCat !== 'calculator' ? cocoCat : undefined,
+      };
     }
-    const boosted = Math.max(
-      rawCocoPhoneScore,
-      side === 'back' ? 0.62 + backScore * 0.3 : 0.62 + frontScore * 0.3,
-      hasFrontImgPhone ? 0.72 + frontImgPhoneScore * 0.22 : 0
-    );
-    return {
-      category: 'cell phone',
-      surfaceSide: side,
-      labelViOverride: formatPhoneLabelWithSide(side, 'vi'),
-      score: Number(Math.min(0.97, boosted).toFixed(3)),
-      reclassifiedFrom: cocoCat !== 'cell phone' ? cocoCat : undefined,
-    };
+
+    // B. Confirmed Smartphone (Front touchscreen OR Rear camera module + body)
+    if (phoneAspect) {
+      const hasStrongPhoneSurface =
+        frontPhoneEvidenceScore >= 0.42 ||
+        backPhoneEvidenceScore >= 0.42 ||
+        hasFrontImgPhone ||
+        hasRearImgPhone;
+      const hasHighCocoPhoneNoKeypad = rawCocoPhoneScore >= 0.58 && calcSurfaceScore < 0.34;
+
+      if (
+        (hasStrongPhoneSurface && maxPhoneSurfaceEv >= calcEvidenceScore + 0.06) ||
+        hasHighCocoPhoneNoKeypad
+      ) {
+        let side: PhoneSurfaceSide = phoneSurface?.surfaceSide || 'unknown';
+        if (side === 'unknown') {
+          if (backPhoneEvidenceScore >= frontPhoneEvidenceScore + 0.05 && (hasRearImgPhone || backScore >= 0.34)) {
+            side = 'back';
+          } else if (hasFrontImgPhone || frontScore >= 0.34) {
+            side = 'front';
+          }
+        }
+        const phoneEvidence = Array.from(
+          new Set([
+            ...surfaceEvidence.filter((e) => e !== 'insufficient_surface_detail'),
+            ...(hasFrontImgPhone ? ['imagenet_smartphone_screen'] : []),
+            ...(hasRearImgPhone ? ['imagenet_rear_camera_body'] : []),
+          ])
+        );
+        if (phoneEvidence.length === 0) phoneEvidence.push('coco_smartphone_strong');
+
+        const clsConf = Number(
+          Math.min(0.97, Math.max(rawCocoPhoneScore, side === 'back' ? 0.58 + backScore * 0.34 : 0.58 + frontScore * 0.34)).toFixed(3)
+        );
+        return {
+          category: 'cell phone',
+          surfaceSide: side,
+          labelViOverride: formatPhoneLabelWithSide(side, 'vi'),
+          score: clsConf,
+          detectionConfidence: detConf,
+          classificationConfidence: clsConf,
+          fineGrainedClass: 'SMARTPHONE',
+          classificationStatus: hasStrongPhoneSurface || rawCocoPhoneScore >= 0.68 ? 'CONFIRMED' : 'UNCERTAIN',
+          visualEvidence: phoneEvidence,
+          reclassifiedFrom: cocoCat !== 'cell phone' ? cocoCat : undefined,
+        };
+      }
+
+      // C. Ambiguous or Insufficient Visual Evidence -> UNKNOWN_ELECTRONIC_DEVICE (No false distraction penalty)
+      if (
+        (cocoCat === 'cell phone' || cocoCat === 'remote' || rawCocoPhoneScore >= 0.14) &&
+        !isHardStationery
+      ) {
+        const clsConf = Number(Math.max(0.32, Math.min(0.58, detConf * 0.85)).toFixed(3));
+        return {
+          category: 'unknown electronic device',
+          labelViOverride: 'Thiết bị chưa rõ (Cần xác thực)',
+          score: clsConf,
+          detectionConfidence: detConf,
+          classificationConfidence: clsConf,
+          fineGrainedClass: 'UNKNOWN_ELECTRONIC_DEVICE',
+          classificationStatus:
+            calcEvidenceScore >= 0.34 && maxPhoneSurfaceEv >= 0.34
+              ? 'UNCERTAIN'
+              : 'INSUFFICIENT_EVIDENCE',
+          visualEvidence: surfaceEvidence.length ? surfaceEvidence : ['insufficient_surface_detail'],
+          reclassifiedFrom: cocoCat,
+        };
+      }
+    }
   }
 
-  const phoneConfusableCoco = new Set(['remote', 'book', 'handbag', 'suitcase', 'tv', 'clock', 'mouse', 'scissors']);
-  if (phoneConfusableCoco.has(cocoCat) && phoneAspect && !isHardStationery) {
+  const phoneConfusableCoco = new Set(['book', 'handbag', 'suitcase', 'tv', 'clock', 'mouse', 'scissors']);
+  if (phoneConfusableCoco.has(cocoCat) && phoneAspect && !isHardStationery && calcEvidenceScore < 0.40) {
     const rearConfirmed =
-      (backScore >= 0.48 && (nearHandPinch || hasRearImgPhone || cocoCat === 'remote')) || backScore >= 0.62;
+      (backScore >= 0.48 && (nearHandPinch || hasRearImgPhone)) || backScore >= 0.62;
     const frontConfirmed =
-      (frontScore >= 0.50 && (nearHandPinch || hasFrontImgPhone || cocoCat === 'remote' || cocoCat === 'tv')) ||
+      (frontScore >= 0.50 && (nearHandPinch || hasFrontImgPhone || cocoCat === 'tv')) ||
       hasFrontImgPhone;
 
     if (rearConfirmed && backScore >= frontScore) {
+      const clsConf = Number(Math.min(0.94, Math.max(detConf, 0.58 + backScore * 0.34)).toFixed(3));
       return {
         category: 'cell phone',
         surfaceSide: 'back',
         labelViOverride: formatPhoneLabelWithSide('back', 'vi'),
-        score: Number(Math.min(0.94, Math.max(picked.score, 0.58 + backScore * 0.34)).toFixed(3)),
+        score: clsConf,
+        detectionConfidence: detConf,
+        classificationConfidence: clsConf,
+        fineGrainedClass: 'SMARTPHONE',
+        classificationStatus: 'CONFIRMED',
+        visualEvidence: surfaceEvidence,
         reclassifiedFrom: cocoCat,
       };
     }
     if (frontConfirmed) {
+      const clsConf = Number(Math.min(0.94, Math.max(detConf, 0.58 + frontScore * 0.34)).toFixed(3));
       return {
         category: 'cell phone',
         surfaceSide: 'front',
         labelViOverride: formatPhoneLabelWithSide('front', 'vi'),
-        score: Number(Math.min(0.94, Math.max(picked.score, 0.58 + frontScore * 0.34)).toFixed(3)),
+        score: clsConf,
+        detectionConfidence: detConf,
+        classificationConfidence: clsConf,
+        fineGrainedClass: 'SMARTPHONE',
+        classificationStatus: 'CONFIRMED',
+        visualEvidence: surfaceEvidence,
         reclassifiedFrom: cocoCat,
       };
     }
@@ -1016,52 +1252,76 @@ export function resolveHybridObjectCategory(params: {
     return (nm === 'hand-held computer' || nm === 'handheld computer' || nm === 'ipod') && Number(c.score || 0) >= 0.14;
   });
   if (tabletHit && area >= 0.045) {
+    const clsConf = Number(Math.max(0.7, detConf).toFixed(3));
     return {
       category: 'tablet',
       labelViOverride: 'Máy tính bảng',
-      score: Number(Math.max(0.7, picked.score).toFixed(3)),
+      score: clsConf,
+      detectionConfidence: detConf,
+      classificationConfidence: clsConf,
+      fineGrainedClass: 'OTHER_OBJECT',
+      classificationStatus: 'CONFIRMED',
+      visualEvidence: ['large_tablet_display'],
       reclassifiedFrom: cocoCat,
     };
   }
 
-  // 4. Slender pen/pencil affinity guard (protects small pens/pencils/rulers from toothbrush/knife/fork/spoon mistakes)
+  // 4. Slender pen/pencil analysis & fine-grained classification (Ballpoint pen vs Pencil)
+  const pp = penPencilAnalysis;
+  const isPenOrPencilCoco =
+    cocoCat === 'pen' ||
+    cocoCat === 'pencil' ||
+    cocoCat === 'toothbrush' ||
+    cocoCat === 'knife' ||
+    cocoCat === 'fork' ||
+    cocoCat === 'spoon' ||
+    cocoCat === 'baseball bat' ||
+    cocoCat === 'scissors' ||
+    cocoCat === 'remote';
+
   const hasPenAffinity = imgCats.some((c) => {
     const nm = normalizeObjectCategory(c.categoryName || '').replace(/_/g, ' ').split(',')[0].trim();
     return (IMAGENET_PEN_AFFINITY_CLUES.has(nm) || Boolean(mapImageNetToStudyCategory(nm))) && Number(c.score || 0) >= 0.08;
   });
-  if (
-    (cocoCat === 'toothbrush' || cocoCat === 'knife' || cocoCat === 'fork' || cocoCat === 'spoon' || cocoCat === 'baseball bat') &&
-    (nearHandPinch || isSlenderShape || hasPenAffinity) &&
-    !hasFrontImgPhone
-  ) {
-    return {
-      category: 'pen',
-      score: Number(Math.max(0.7, picked.score).toFixed(3)),
-      reclassifiedFrom: cocoCat,
-    };
-  }
 
   if (
-    nearHandPinch &&
-    (cocoCat === 'toothbrush' ||
-      ((cocoCat === 'knife' || cocoCat === 'fork' || cocoCat === 'spoon' || cocoCat === 'scissors') && picked.score < 0.72) ||
-      (cocoCat === 'remote' && picked.score < 0.42 && isSlenderShape))
+    (pp?.detected || (isPenOrPencilCoco && (nearHandPinch || isSlenderShape || hasPenAffinity))) &&
+    !hasFrontImgPhone
   ) {
+    const isPencil = pp?.kind === 'pencil' || (pp?.pencilScore || 0) >= (pp?.penScore || 0) + 0.05 || cocoCat === 'pencil';
+    const finalCat = isPencil ? 'pencil' : 'pen';
+    const finalLabel = isPencil ? 'Bút chì' : 'Bút bi';
+    const bestScore = pp?.detected ? Math.max(pp.penScore, pp.pencilScore) : detConf;
+    const clsConf = Number(Math.max(0.72, Math.min(0.96, bestScore + 0.22)).toFixed(3));
+    const evidence = pp?.visualEvidence?.length ? pp.visualEvidence : nearHandPinch ? ['hand_pinch_pen_grip'] : ['slender_stationery_shape'];
+
     return {
-      category: 'pen',
-      score: Number(Math.max(0.66, picked.score).toFixed(3)),
-      reclassifiedFrom: cocoCat,
+      category: finalCat,
+      labelViOverride: finalLabel,
+      score: clsConf,
+      detectionConfidence: detConf,
+      classificationConfidence: clsConf,
+      fineGrainedClass: 'OTHER_OBJECT',
+      classificationStatus: 'CONFIRMED',
+      visualEvidence: evidence,
+      reclassifiedFrom: cocoCat !== finalCat ? cocoCat : undefined,
     };
   }
 
   // 5. Universal ImageNet refinement (decor/paintings/plants, snacks/comic books, small stationery, gadgets)
   if (imgCats.length > 0 && cocoCat !== 'person') {
-    const uni = extractUniversalImageNetObject(imgCats, 0.10, picked.score < 0.45 ? 0.19 : 0.42, normBox);
-    if (uni && (picked.score < 0.45 || uni.score >= 0.44 || (cocoCat === 'book' && ['comic book', 'magazine', 'novel', 'workbook', 'notebook'].includes(uni.category)))) {
+    const uni = extractUniversalImageNetObject(imgCats, 0.10, detConf < 0.45 ? 0.19 : 0.42, normBox);
+    if (uni && (detConf < 0.45 || uni.score >= 0.44 || (cocoCat === 'book' && ['comic book', 'magazine', 'novel', 'workbook', 'notebook'].includes(uni.category)))) {
+      const clsConf = Number(Math.max(detConf, Math.min(0.94, uni.score * 1.2 + 0.36)).toFixed(3));
       return {
         category: uni.category,
         labelViOverride: uni.labelVi,
-        score: Number(Math.max(picked.score, Math.min(0.94, uni.score * 1.2 + 0.36)).toFixed(3)),
+        score: clsConf,
+        detectionConfidence: detConf,
+        classificationConfidence: clsConf,
+        fineGrainedClass: uni.category === 'calculator' ? 'HANDHELD_CALCULATOR' : 'OTHER_OBJECT',
+        classificationStatus: 'CONFIRMED',
+        visualEvidence: [`imagenet_universal:${uni.category}`],
         reclassifiedFrom: cocoCat !== uni.category ? cocoCat : undefined,
       };
     }
@@ -1069,6 +1329,16 @@ export function resolveHybridObjectCategory(params: {
 
   return {
     category: cocoCat,
-    score: picked.score,
+    score: detConf,
+    detectionConfidence: detConf,
+    classificationConfidence: detConf,
+    fineGrainedClass:
+      cocoCat === 'cell phone'
+        ? 'SMARTPHONE'
+        : cocoCat === 'calculator'
+          ? 'HANDHELD_CALCULATOR'
+          : 'OTHER_OBJECT',
+    classificationStatus: 'CONFIRMED',
+    visualEvidence: [`coco_detection:${cocoCat}`],
   };
 }

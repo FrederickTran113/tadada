@@ -78,8 +78,8 @@ export function OverviewView({
         title={tr(lang, 'Trung tâm Phân tích Tập trung FocusChange AI', 'FocusChange AI Analytics Overview')}
         subtitle={tr(
           lang,
-          'Kho dữ liệu khởi đầu trống hoàn toàn (0 người). Thêm tên người cần theo dõi, mở Camera AI để học thói quen 1-1 và đồng bộ toàn bộ lên Cloud Storage.',
-          'Starts completely empty (0 profiles). Add profiles, launch Camera AI for 1-to-1 habit tracking, and sync automatically to Cloud Storage.'
+          'Kho dữ liệu khởi đầu trống hoàn toàn (0 người). Thêm tên người cần theo dõi, bật camera để học thói quen 1-1 và đồng bộ toàn bộ lên Cloud Storage.',
+          'Starts completely empty (0 profiles). Add profiles, turn on camera for 1-to-1 habit tracking, and sync automatically to Cloud Storage.'
         )}
         actions={
           <>
@@ -89,7 +89,7 @@ export function OverviewView({
               className="min-h-[44px] px-5 py-2.5 rounded-xl text-sm font-semibold whitespace-nowrap"
             >
               <Play className="w-4 h-4" />
-              <span>{cameraRunning ? tr(lang, 'Quay lại Camera đang đo', 'Open Live Camera') : tr(lang, 'Mở Camera AI', 'Launch Camera AI')}</span>
+              <span>{cameraRunning ? tr(lang, 'Quay lại Camera đang đo', 'Open Live Camera') : tr(lang, 'Bật camera', 'Start Camera')}</span>
             </GlassButton>
             <GlassButton
               onClick={() => onNavigate('storage')}
@@ -328,7 +328,7 @@ export function OverviewView({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-bold text-sm sm:text-base">
                 <Camera className="w-4 h-4 text-cyan-500" />
-                <span>{tr(lang, 'Trạng thái Camera AI', 'Camera AI Status')}</span>
+                <span>{tr(lang, 'Trạng thái Camera', 'Camera Status')}</span>
               </div>
               <span
                 className={`text-xs font-mono font-bold inline-flex items-center gap-1.5 ${
@@ -367,7 +367,7 @@ export function OverviewView({
               className="w-full min-h-[42px] px-4 py-2 rounded-xl text-xs font-semibold"
             >
               <Play className="w-3.5 h-3.5" />
-              <span>{cameraRunning ? tr(lang, 'Xem màn hình Camera', 'View Live Feed') : tr(lang, 'Khởi chạy Camera AI', 'Start Camera AI')}</span>
+              <span>{cameraRunning ? tr(lang, 'Xem màn hình Camera', 'View Live Feed') : tr(lang, 'Bật camera', 'Start Camera')}</span>
             </GlassButton>
           </GlassCard>
 

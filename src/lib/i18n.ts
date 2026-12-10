@@ -44,7 +44,7 @@ export const ALERT_LABELS: Record<string, { vi: string; en: string }> = {
   CONTEXT_DEVIATION: { vi: 'Lệch ngữ cảnh lớp', en: 'Context deviation' },
   PHONE_DETECTED: { vi: 'Phát hiện điện thoại trong khung hình', en: 'Cell phone detected in frame' },
   OBJECT_DISTRACTION: { vi: 'Vật dụng gây mất tập trung (>= 2 giây)', en: 'Distracting object in frame (>= 2s)' },
-  HEAD_DOWN: { vi: 'Cúi đầu quá 10 giây', en: 'Head bowed > 10 seconds' },
+  HEAD_DOWN: { vi: 'Cúi đầu quá 3 phút', en: 'Head bowed > 3 minutes' },
 };
 
 export const SENSITIVITY_NAMES = {

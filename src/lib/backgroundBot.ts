@@ -6,6 +6,9 @@ import type {
   BotDetectedItem,
   ClassContextId,
   DetectedObjectRecord,
+  DeviceClassificationStatus,
+  FineGrainedDeviceClass,
+  LiveDetectedObject,
   MeasurementSession,
   ObjectContextEvaluationResult,
   ObjectEvaluationSource,
@@ -26,6 +29,7 @@ import {
   normalizeObjectCategory,
   translateObjectLabelVi,
 } from './objectLabels';
+import { auth } from './firebaseClient';
 
 export interface ObjectContextSignals {
   category: string;
@@ -38,6 +42,9 @@ export interface ObjectContextSignals {
   gazeDirectedAtObject?: boolean;
   hasStudyToolsNearby?: boolean;
   studentHeadDownOrFocused?: boolean;
+  fineGrainedClass?: FineGrainedDeviceClass;
+  classificationStatus?: DeviceClassificationStatus;
+  visualEvidence?: string[];
   lang?: Lang;
 }
 
@@ -131,11 +138,40 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     };
   }
 
-  // 3. Explicit Study Tools (Bút, Sách, Vở, Thước, Máy tính, USB, Chuột, Ba lô, Kéo, Dập ghim...)
+  // 2.5 Unknown electronic device / insufficient visual evidence -> NEVER penalize or alert
+  if (
+    cat === 'unknown electronic device' ||
+    signals.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE' ||
+    signals.classificationStatus === 'INSUFFICIENT_EVIDENCE'
+  ) {
+    const evText =
+      signals.visualEvidence && signals.visualEvidence.length > 0
+        ? ` (${signals.visualEvidence.slice(0, 3).join(', ')})`
+        : '';
+    return {
+      category: cat,
+      primaryGroup: 'study_tool',
+      objectRole: 'ambiguous',
+      usageStatus: 'unused_background',
+      isBeingUsed: Boolean(signals.nearHandPinch),
+      isDistractor: false,
+      usageVerdictVi:
+        lang === 'en'
+          ? `Unknown electronic device · Insufficient visual evidence between phone/calculator${evText} (No alert)`
+          : `Thiết bị chưa đủ chứng cứ phân biệt điện thoại/máy tính${evText} · Không phát cảnh báo`,
+      groupVi: getDistractorGroupVi('unknown electronic device', lang),
+    };
+  }
+
+  // 3. Explicit Study Tools (Bút, Sách, Vở, Thước, Máy tính cầm tay, USB, Chuột, Ba lô, Kéo, Dập ghim...)
   if (role === 'study') {
     const activeStudy = Boolean(
       signals.nearHandPinch || signals.studentHeadDownOrFocused || signals.gazeDirectedAtObject
     );
+    const calcEvidence =
+      cat === 'calculator' && signals.visualEvidence && signals.visualEvidence.length > 0
+        ? ` [${signals.visualEvidence.slice(0, 2).join(', ')}]`
+        : '';
     return {
       category: cat,
       primaryGroup: 'study_tool',
@@ -145,11 +181,11 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
       isDistractor: false,
       usageVerdictVi: activeStudy
         ? lang === 'en'
-          ? 'Study tool · Actively used for learning (Focused)'
-          : 'Vật dụng học tập · Học sinh đang cầm/dùng để học (Tập trung)'
+          ? `Study tool${calcEvidence} · Actively used for learning (Focused)`
+          : `Vật dụng học tập${calcEvidence} · Học sinh đang cầm/dùng để học (Tập trung)`
         : lang === 'en'
-          ? 'Study tool · Ready on study desk (Safe · Focused)'
-          : 'Vật dụng học tập · Đặt sẵn trên bàn học (An toàn · Tập trung)',
+          ? `Study tool${calcEvidence} · Ready on study desk (Safe · Focused)`
+          : `Vật dụng học tập${calcEvidence} · Đặt sẵn trên bàn học (An toàn · Tập trung)`,
       groupVi: getDistractorGroupVi(cat, lang),
     };
   }
@@ -859,8 +895,9 @@ export function processBackgroundBotCommand(params: {
   query: string;
   storage: StorageSnapshot;
   selectedTargetId: string;
+  liveDetectedObjects?: LiveDetectedObject[];
 }): BotChatResponse {
-  const { query, storage, selectedTargetId } = params;
+  const { query, storage, selectedTargetId, liveDetectedObjects = [] } = params;
   const lang = storage.settings.lang;
   const q = query.trim().toLowerCase();
 
@@ -897,7 +934,26 @@ export function processBackgroundBotCommand(params: {
   const wantsBarChart =
     q.includes('cột') || q.includes('cot') || q.includes('bar') || q.includes('column');
 
+  const wantsHandheldComparison =
+    q.includes('điện thoại') ||
+    q.includes('dien thoai') ||
+    q.includes('smartphone') ||
+    q.includes('phone') ||
+    q.includes('máy tính') ||
+    q.includes('may tinh') ||
+    q.includes('calculator') ||
+    q.includes('cầm') ||
+    q.includes('cam') ||
+    q.includes('holding') ||
+    q.includes('confidence') ||
+    q.includes('tin cậy') ||
+    q.includes('tin cay') ||
+    q.includes('tại sao') ||
+    q.includes('tai sao') ||
+    q.includes('why');
+
   const wantsObjects =
+    wantsHandheldComparison ||
     q.includes('vật thể') ||
     q.includes('vat the') ||
     q.includes('đồ vật') ||
@@ -909,13 +965,44 @@ export function processBackgroundBotCommand(params: {
     q.includes('gia dụng') ||
     q.includes('chậu cây') ||
     q.includes('bức tranh') ||
-    q.includes('điện thoại') ||
     q.includes('vật nhỏ') ||
     q.includes('sử dụng') ||
     q.includes('yolo') ||
+    q.includes('visible') ||
+    q.includes('hiện có') ||
     q.includes('object');
 
   if (wantsObjects) {
+    // Prefer real-time tracked frame objects if camera/simulation is active, supplemented by Storage records
+    const activeLive = liveDetectedObjects.filter((o) => o.category !== 'person');
+    if (activeLive.length > 0) {
+      const liveLines = activeLive.map((o, idx) => {
+        const detPct = Math.round((o.detectionConfidence ?? o.confidence) * 100);
+        const clsPct = Math.round((o.classificationConfidence ?? o.confidence) * 100);
+        const fg = o.fineGrainedClass || (o.category === 'calculator' ? 'HANDHELD_CALCULATOR' : o.category === 'cell phone' ? 'SMARTPHONE' : 'OTHER_OBJECT');
+        const status = o.classificationStatus || 'CONFIRMED';
+        const ev = o.visualEvidence?.length ? o.visualEvidence.slice(0, 4).join(', ') : (lang === 'en' ? 'frame ROI features' : 'đặc trưng bề mặt ROI');
+        const trackTag = o.trackingId ? ` · Track ${o.trackingId}` : '';
+        const holdTag = o.interactionSignals?.nearHandPinch
+          ? lang === 'en' ? 'In hand' : 'Đang cầm trên tay'
+          : lang === 'en' ? 'On desk/scene' : 'Trên bàn/khung hình';
+        return `${idx + 1}. ${o.labelVi} [${fg} · ${status}${trackTag}] — ${holdTag} | Det ${detPct}% / Cls ${clsPct}% | ${lang === 'en' ? 'Evidence' : 'Chứng cứ'}: ${ev}`;
+      });
+
+      const unknownCount = activeLive.filter(
+        (o) => o.category === 'unknown electronic device' || o.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE'
+      ).length;
+      const calcCount = activeLive.filter((o) => o.category === 'calculator' || o.fineGrainedClass === 'HANDHELD_CALCULATOR').length;
+      const phoneCount = activeLive.filter((o) => o.category === 'cell phone' || o.fineGrainedClass === 'SMARTPHONE').length;
+
+      return {
+        replyText:
+          lang === 'en'
+            ? `Live Tracked Frame Analysis (${activeLive.length} object(s) · ${calcCount} calculator, ${phoneCount} smartphone, ${unknownCount} uncertain):\n${liveLines.join('\n')}${unknownCount > 0 ? '\nNote: Unknown electronic devices are NOT flagged as distractors due to insufficient visual evidence.' : ''}`
+            : `Phân tích trực tiếp trên khung hình (${activeLive.length} vật thể · ${calcCount} máy tính cầm tay, ${phoneCount} điện thoại, ${unknownCount} thiết bị chưa rõ):\n${liveLines.join('\n')}${unknownCount > 0 ? '\nLưu ý: Thiết bị chưa đủ chứng cứ thị giác KHÔNG bị gắn cờ mất tập trung.' : ''}`,
+      };
+    }
+
     const inFrame = storage.objects.filter((o) => o.currentlyInFrame);
     const distractors = storage.objects.filter((o) => o.isDistractor && o.detectionCount > 0);
     const safeItems = storage.objects.filter((o) => !o.isDistractor && o.detectionCount > 0);
@@ -929,8 +1016,8 @@ export function processBackgroundBotCommand(params: {
       return {
         replyText:
           lang === 'en'
-            ? 'No objects logged in Storage yet. Upload a photo via "Identify Objects (Image)" or start the Camera — I distinguish 35+ study tools, 30 distractors, decor items (potted plants, paintings), household items, small desk tools (USB, eraser, sharpener), and judge whether & how the student uses each item.'
-            : 'Chưa có đồ vật nào trong Storage. Hãy bấm "Nhận diện đồ vật (Ảnh)" hoặc mở Camera — Chatbox AI phân biệt rõ: Dụng cụ học tập (bút, thước, vở, USB, gọt bút chì...), Đồ trang trí (chậu cây, bức tranh...), Đồ gia dụng (đèn bàn, ghế, cốc...) và đánh giá xem học sinh có đang dùng vật gây xao nhãng hay không.',
+            ? 'No objects detected in the current live frame or Storage yet. Start Camera or upload an image — I distinguish Smartphone (front screen & rear camera lenses) vs Handheld Calculator (physical keypad & small LCD) vs Unknown Electronic Device (insufficient evidence, no false alert).'
+            : 'Chưa có vật thể nào trong khung hình trực tiếp hoặc Storage. Hãy mở Camera hoặc tải ảnh lên — Trợ lý ảo phân biệt rạch ròi Điện thoại (màn hình/cụm camera sau) với Máy tính cầm tay (bàn phím vật lý + LCD nhỏ) và Thiết bị chưa rõ (thiếu chứng cứ -> không báo nhầm).',
       };
     }
 
@@ -938,13 +1025,13 @@ export function processBackgroundBotCommand(params: {
       .slice(0, 10)
       .map(
         (o) =>
-          `${o.labelVi || translateObjectLabelVi(o.category)} [${getDistractorGroupVi(o.category, lang)}] (${o.currentlyInFrame ? (lang === 'en' ? 'in frame' : 'đang trong khung') : `${o.detectionCount}x`})`
+          `${o.labelVi || translateObjectLabelVi(o.category)} [${getDistractorGroupVi(o.category, lang)}] (${Math.round(o.maxConfidence * 100)}%, ${o.currentlyInFrame ? (lang === 'en' ? 'in frame' : 'đang trong khung') : `${o.detectionCount}x`})${o.botReasonVi ? ` — ${o.botReasonVi}` : ''}`
       )
-      .join(', ');
+      .join('\n  • ');
     const studyList = studyItems
       .slice(0, 10)
-      .map((o) => `${o.labelVi || translateObjectLabelVi(o.category)} (${o.detectionCount}x)`)
-      .join(', ');
+      .map((o) => `${o.labelVi || translateObjectLabelVi(o.category)} (${Math.round(o.maxConfidence * 100)}%, ${o.detectionCount}x)${o.botReasonVi ? ` — ${o.botReasonVi}` : ''}`)
+      .join('\n  • ');
     const decorList = decorAndHousehold
       .slice(0, 8)
       .map(
@@ -956,8 +1043,8 @@ export function processBackgroundBotCommand(params: {
     return {
       replyText:
         lang === 'en'
-          ? `Bot Contextual Object Evaluation (${inFrame.length} active):\n• Study tools (Safe · Focused): ${studyList || 'None'}.\n• Decor & Household (Safe, no false penalty): ${decorList || 'None'}.\n• Distractors in use / desk zone (>=2s rule): ${distractorList || 'None'}.\nTip: Upload/paste any photo below for per-item usage reasoning.`
-          : `Đánh giá ngữ cảnh đồ vật (${inFrame.length} vật đang hiện diện):\n• Dụng cụ học tập (An toàn · Tập trung): ${studyList || 'Chưa có'}.\n• Đồ trang trí & Đồ gia dụng (An toàn · Không đánh giá nhầm): ${decorList || 'Chưa có'}.\n• Vật gây mất tập trung (>=2s): ${distractorList || 'Chưa có'}.\nMẹo: Dán hoặc tải ảnh bất kỳ bên dưới để Chatbox tự phân tích từng vật nhỏ, đồ trang trí và cách học sinh sử dụng.`,
+          ? `Session Object Recognition Summary (${inFrame.length} active in frame):\n• Study tools (Safe · Focused):\n  • ${studyList || 'None'}\n• Decor & Household (Safe): ${decorList || 'None'}\n• Potential distractors (>=2s rule):\n  • ${distractorList || 'None'}\nTip: Upload/paste an image below for frame-level fine-grained inspection.`
+          : `Tổng hợp nhận diện vật thể trong phiên (${inFrame.length} đang hiện diện):\n• Dụng cụ học tập (An toàn · Tập trung):\n  • ${studyList || 'Chưa có'}\n• Đồ trang trí & Gia dụng (An toàn): ${decorList || 'Chưa có'}\n• Vật gây mất tập trung (>=2s):\n  • ${distractorList || 'Chưa có'}\nMẹo: Tải/dán ảnh bên dưới hoặc mở Kiểm thử Ma trận nhầm lẫn để đo độ chính xác thực tế.`,
     };
   }
 
@@ -1091,6 +1178,8 @@ const CONTEXT_SENSITIVE_CATEGORIES = new Set([
   'comic book',
   'magazine',
   'cell phone',
+  'calculator',
+  'unknown electronic device',
 ]);
 
 export function shouldTriggerGeminiObjectPrompt(params: {
@@ -1112,8 +1201,16 @@ export function shouldTriggerGeminiObjectPrompt(params: {
   if (lastPromptSig !== undefined && lastPromptSig !== currentSig) return true;
 
   const norm = normalizeObjectCategory(category);
+  const needsCropDisambiguation =
+    context.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE' ||
+    context.classificationStatus === 'INSUFFICIENT_EVIDENCE' ||
+    context.classificationStatus === 'UNCERTAIN' ||
+    norm === 'unknown electronic device';
+
   const isContextSensitive =
-    context.subRole === 'ambiguous' || CONTEXT_SENSITIVE_CATEGORIES.has(norm);
+    needsCropDisambiguation ||
+    context.subRole === 'ambiguous' ||
+    CONTEXT_SENSITIVE_CATEGORIES.has(norm);
   if (isContextSensitive && existing.evaluatedBy !== 'gemini_prompt') {
     return true;
   }
@@ -1132,9 +1229,15 @@ export async function callServerObjectPromptEvaluator(params: {
   const defaultPrimaryGroup = context.primaryGroup || getPrimaryObjectCategoryGroup(category);
   const defaultSubRole = context.subRole || getObjectRole(category);
 
+  const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+
   const response = await fetch('/api/bot/evaluate-object-context', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       category,
       labelVi,
@@ -1144,6 +1247,10 @@ export async function callServerObjectPromptEvaluator(params: {
       classContext: context.classContext || 'lecture',
       studentName: context.studentName || 'Học sinh',
       surfaceSide: context.surfaceSide || 'unknown',
+      fineGrainedClass: context.fineGrainedClass,
+      classificationStatus: context.classificationStatus,
+      visualEvidence: context.visualEvidence,
+      imageCropDataUrl: context.imageCropDataUrl,
       lang,
       promptGuide: buildObjectClassifierPromptGuide(),
       signals: {
@@ -1181,6 +1288,83 @@ export async function callServerObjectPromptEvaluator(params: {
   return {
     ...payload.result,
     evaluatedBy: 'gemini_prompt',
+  };
+}
+
+export function buildStorageContextSummary(storage: StorageSnapshot): string {
+  const studentLines = storage.students.slice(0, 30).map((st) => {
+    const notes = st.habitBaseline.habitNotes.slice(0, 3).join('; ') || (st.habitBaseline.ready ? 'Đã khóa mốc cá nhân' : 'Đang học mốc');
+    return `- [id=${st.id}] ${st.name} (${st.className || 'N/A'}): SEI TB=${Math.round(st.stats.avgSei)}%, phiên=${st.stats.sessions}, phút hợp lệ=${st.stats.validMinutes}, mất TT=${st.stats.totalDistractions}, cảnh báo 5x=${st.stats.alertCount}, ghi chú=${notes}`;
+  });
+  const recentSessions = storage.sessions.slice(0, 10).map((s) => {
+    return `- ${s.studentName}: SEI=${Math.round(s.avgSei)}%, ${s.durationMin} phút (${s.context}), mất TT=${s.distractionsInSession}`;
+  });
+  const recentAlerts = storage.alerts.slice(0, 12).map((a) => {
+    return `- ${a.studentName}: ${a.type} (level ${a.level}, SEI ${Math.round(a.sei)}%) lúc ${a.timestamp}`;
+  });
+  const activeObjects = storage.objects.slice(0, 12).map((o) => {
+    return `- ${o.labelVi} (${o.category}): group=${o.primaryGroup || 'study_tool'}, xao nhãng=${o.isDistractor ? 'CÓ' : 'KHÔNG'}, số lần=${o.detectionCount}`;
+  });
+
+  return [
+    `Lớp: ${storage.settings.className} (${storage.settings.schoolYear}), ngữ cảnh hiện tại=${storage.classContext}`,
+    `Tổng học sinh=${storage.students.length}, tổng phiên=${storage.sessions.length}, tổng cảnh báo=${storage.alerts.length}`,
+    studentLines.length ? `Danh sách học sinh:\n${studentLines.join('\n')}` : 'Danh sách học sinh: Trống',
+    recentSessions.length ? `Phiên đo gần nhất:\n${recentSessions.join('\n')}` : '',
+    recentAlerts.length ? `Cảnh báo gần nhất:\n${recentAlerts.join('\n')}` : '',
+    activeObjects.length ? `Vật thể đã ghi nhận:\n${activeObjects.join('\n')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+    .slice(0, 5800);
+}
+
+export async function callServerBotChat(params: {
+  message: string;
+  storage: StorageSnapshot;
+  lang?: Lang;
+}): Promise<{ reply: string; suggestedChartStudentId?: string }> {
+  const { message, storage, lang = 'vi' } = params;
+  const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+
+  const response = await fetch('/api/bot/chat', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      message,
+      lang,
+      contextSummary: buildStorageContextSummary(storage),
+    }),
+  });
+
+  let payload: {
+    ok?: boolean;
+    error?: string;
+    reply?: string;
+    suggestedChartStudentId?: string;
+  } | null = null;
+  try {
+    payload = (await response.json()) as {
+      ok?: boolean;
+      error?: string;
+      reply?: string;
+      suggestedChartStudentId?: string;
+    };
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok || !payload?.ok || !payload.reply) {
+    throw new Error(payload?.error || `AI chat error (${response.status})`);
+  }
+
+  return {
+    reply: payload.reply,
+    suggestedChartStudentId: payload.suggestedChartStudentId,
   };
 }
 

@@ -1,19 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FaceLandmarker,
-  FilesetResolver,
   HandLandmarker,
   ImageClassifier,
   ObjectDetector,
 } from '@mediapipe/tasks-vision';
 import {
-  AlertTriangle,
   Bell,
-  Box,
   Camera,
   Check,
   Edit3,
-  Eye,
   FlipHorizontal,
   Mic,
   MicOff,
@@ -33,9 +29,31 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  createVideoFaceLandmarker,
+  createVideoHandLandmarkerSafe,
+  createVideoImageClassifierSafe,
+  createVideoObjectDetectorSafe,
+} from '../lib/aiModelRegistry';
+import { createAdaptiveBudgetState, updateAdaptiveBudget } from '../lib/adaptiveFrameBudget';
+import {
+  classifyObjectInteractionZone,
+  computeDeskZones,
+  computeFaceZones,
+  computeHandGripRegions,
+  isBoxDominatedByFace,
+  isBoxNearHandGrip,
+  isBoxNearWrist,
+  toSafeRoi,
+  type DeskStudyZone,
+  type FaceZoneBox,
+} from '../lib/roiHelpers';
+import { CameraTelemetryPanel } from './camera/CameraTelemetryPanel';
 import type {
   AlertRecord,
   ClassContextId,
+  DeviceClassificationStatus,
+  FineGrainedDeviceClass,
   LiveDetectedObject,
   LiveFaceMetrics,
   MeasurementSession,
@@ -66,11 +84,18 @@ import {
   translateObjectLabelVi,
 } from '../lib/objectLabels';
 import { analyzePhoneSurfaceSignals } from '../lib/phoneSurfaceAnalyzer';
+import { analyzePenPencilSignals } from '../lib/penPencilAnalyzer';
+import {
+  applyTemporalObjectVoting,
+  createTemporalTrackerState,
+} from '../lib/temporalObjectTracker';
 import {
   assignFacesOneToOne,
   computeCentroidSignature,
+  computeHeadPose,
   computeMar,
   computeSignatureDistance,
+  createFaceOverlaySmootherState,
   drawFaceOverlay,
   evaluateEyeClosure,
   evaluateHeadDown,
@@ -81,10 +106,11 @@ import {
   findAnyMatchingStudent,
   generateSimulatedFace,
   matchFacesToPersistentTracks,
+  resolveHeadPoseThresholds,
   scoreFaceMetrics,
   shouldEnrichStudentSignature,
+  smoothFacesForOverlay,
   DISTRACTOR_OBJECT_HOLD_TARGET_MS,
-  HEAD_DOWN_HOLD_TARGET_MS,
   YAWN_HOLD_TARGET_MS,
   LOOK_AWAY_HOLD_TARGET_MS,
   BLINK_CHECK_WINDOW_MS,
@@ -114,6 +140,9 @@ export interface LiveTimelineSample {
 export interface BotLiveObjectVerdict {
   primaryGroup: ObjectPrimaryGroup;
   subRole: ObjectRole;
+  fineGrainedClass?: FineGrainedDeviceClass;
+  classificationStatus?: DeviceClassificationStatus;
+  visualEvidence?: string[];
   isDistractor: boolean;
   isBeingUsed: boolean;
   reasonVi: string;
@@ -161,6 +190,7 @@ interface CameraViewProps {
   onUpdateCameraSettings: (patch: Partial<StorageSnapshot['settings']['camera']>) => void;
   onLiveSeiChange: (sei: number | null, running: boolean) => void;
   onLiveTimelineSample?: (samples: LiveTimelineSample[]) => void;
+  onLiveObjectsChange?: (objects: LiveDetectedObject[]) => void;
 }
 
 interface FaceAccumulator {
@@ -185,6 +215,7 @@ interface FaceAccumulator {
   headDown: HeadDownTrackerState;
   lookAway: LookAwayTrackerState;
   blinkIrregularity: BlinkIrregularityTrackerState;
+  headPoseSmooth?: { yaw: number; pitch: number; roll: number } | null;
   samples: { sei: number; ear: number; mar: number; bpm: number; perclos: number; dist: number; ts: number }[];
 }
 
@@ -239,122 +270,45 @@ function createHeadDownTracker(): HeadDownTrackerState {
   };
 }
 
-function toSafeRoi(box: { x: number; y: number; width: number; height: number }, pad = 0.05) {
-  const minSpan = 0.12;
-  const cx = box.x + box.width / 2;
-  const cy = box.y + box.height / 2;
-  const halfW = Math.max(minSpan / 2, box.width / 2 + pad);
-  const halfH = Math.max(minSpan / 2, box.height / 2 + pad);
-  const left = Math.max(0, Math.min(0.88, cx - halfW));
-  const top = Math.max(0, Math.min(0.88, cy - halfH));
-  const right = Math.min(1, Math.max(left + 0.08, cx + halfW));
-  const bottom = Math.min(1, Math.max(top + 0.08, cy + halfH));
-  return { left, top, right, bottom };
-}
+// ROI geometry & hand/face gating helpers are imported from ../lib/roiHelpers
 
-function computeHandGripRegions(landmarksList: { x: number; y: number }[][]) {
-  return landmarksList
-    .filter((pts) => pts.length >= 21)
-    .map((pts) => {
-      let minX = 1;
-      let minY = 1;
-      let maxX = 0;
-      let maxY = 0;
-      for (const p of pts) {
-        if (p.x < minX) minX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y > maxY) maxY = p.y;
-      }
-      const w = Math.max(0.07, maxX - minX);
-      const h = Math.max(0.07, maxY - minY);
-      const padX = w * 0.42;
-      const padY = h * 0.42;
-      const x = Math.max(0, minX - padX);
-      const y = Math.max(0, minY - padY);
+let roiCropCanvas: HTMLCanvasElement | null = null;
 
-      const thumb = pts[4];
-      const indexTip = pts[8];
-      const px = (thumb.x + indexTip.x) / 2;
-      const py = (thumb.y + indexTip.y) / 2;
-      const pinchSpan = Math.max(0.11, Math.hypot(thumb.x - indexTip.x, thumb.y - indexTip.y) * 2.2);
-      const pLeft = Math.max(0, px - pinchSpan / 2);
-      const pTop = Math.max(0, py - pinchSpan / 2);
-
-      const wrist = pts[0];
-      const wristSpan = 0.12;
-      const wristBox = wrist
-        ? {
-            x: Math.max(0, wrist.x - wristSpan / 2),
-            y: Math.max(0, wrist.y - wristSpan / 2),
-            width: Math.min(1 - Math.max(0, wrist.x - wristSpan / 2), wristSpan),
-            height: Math.min(1 - Math.max(0, wrist.y - wristSpan / 2), wristSpan),
-          }
-        : undefined;
-
-      return {
-        box: {
-          x,
-          y,
-          width: Math.min(1 - x, w + padX * 2),
-          height: Math.min(1 - y, h + padY * 2),
-        },
-        pinchPoints: [pts[4], pts[8], pts[12]].filter(Boolean),
-        wristPoint: wrist,
-        pinchBox: {
-          x: pLeft,
-          y: pTop,
-          width: Math.min(1 - pLeft, pinchSpan),
-          height: Math.min(1 - pTop, pinchSpan),
-        },
-        wristBox,
-      };
-    });
-}
-
-function isBoxNearHandGrip(
-  box: { x: number; y: number; width: number; height: number },
-  handBoxes: ReturnType<typeof computeHandGripRegions>
-): boolean {
-  for (const h of handBoxes) {
-    const x1 = Math.max(box.x, h.box.x);
-    const y1 = Math.max(box.y, h.box.y);
-    const x2 = Math.min(box.x + box.width, h.box.x + h.box.width);
-    const y2 = Math.min(box.y + box.height, h.box.y + h.box.height);
-    const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
-    const union = Math.max(1e-5, box.width * box.height + h.box.width * h.box.height - inter);
-    if (inter / union > 0.08) return true;
-    for (const pt of h.pinchPoints) {
-      if (
-        pt.x >= box.x - 0.07 &&
-        pt.x <= box.x + box.width + 0.07 &&
-        pt.y >= box.y - 0.07 &&
-        pt.y <= box.y + box.height + 0.07
-      ) {
-        return true;
-      }
-    }
+function captureNormalizedRoiCrop(
+  videoEl: HTMLVideoElement | null,
+  bbox: { x: number; y: number; width: number; height: number }
+): string | undefined {
+  if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+    return undefined;
   }
-  return false;
-}
+  try {
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    const pad = 0.04;
+    const x1 = Math.max(0, Math.floor((bbox.x - pad) * vw));
+    const y1 = Math.max(0, Math.floor((bbox.y - pad) * vh));
+    const x2 = Math.min(vw, Math.ceil((bbox.x + bbox.width + pad) * vw));
+    const y2 = Math.min(vh, Math.ceil((bbox.y + bbox.height + pad) * vh));
+    const sw = Math.max(16, x2 - x1);
+    const sh = Math.max(16, y2 - y1);
+    const maxSide = 192;
+    const scale = Math.min(1, maxSide / Math.max(sw, sh));
+    const tw = Math.max(16, Math.round(sw * scale));
+    const th = Math.max(16, Math.round(sh * scale));
 
-function isBoxNearWrist(
-  box: { x: number; y: number; width: number; height: number },
-  handBoxes: ReturnType<typeof computeHandGripRegions>
-): boolean {
-  for (const h of handBoxes) {
-    const w = h.wristPoint;
-    if (!w) continue;
-    if (
-      w.x >= box.x - 0.07 &&
-      w.x <= box.x + box.width + 0.07 &&
-      w.y >= box.y - 0.07 &&
-      w.y <= box.y + box.height + 0.07
-    ) {
-      return true;
+    if (!roiCropCanvas && typeof document !== 'undefined') {
+      roiCropCanvas = document.createElement('canvas');
     }
+    if (!roiCropCanvas) return undefined;
+    roiCropCanvas.width = tw;
+    roiCropCanvas.height = th;
+    const ctx = roiCropCanvas.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.drawImage(videoEl, x1, y1, sw, sh, 0, 0, tw, th);
+    return roiCropCanvas.toDataURL('image/jpeg', 0.72);
+  } catch {
+    return undefined;
   }
-  return false;
 }
 
 function applyBotContextToLiveObjects(
@@ -384,7 +338,7 @@ function applyBotContextToLiveObjects(
     (o) => getObjectRole(o.category) === 'study' && o.category !== 'person'
   );
   const studentHeadDownOrFocused = metricsList.some(
-    (m) => (m.headDownHoldMs || 0) > 400 || Math.abs(m.yawDeg) < 16
+    (m) => (m.headDownHoldMs || 0) > 400 || Math.abs(m.yawDeg) < 26
   );
 
   return objects.map((obj) => {
@@ -406,7 +360,7 @@ function applyBotContextToLiveObjects(
       if (!fb) return false;
       const dx = objCx - fb.cx;
       const alignedHoriz = Math.abs(dx) < 0.16 || (dx > 0.08 && m.yawDeg > 8) || (dx < -0.08 && m.yawDeg < -8);
-      const lookingDownOrDirect = objCy > fb.cy ? m.pitchDeg >= 4 : Math.abs(m.pitchDeg) < 18;
+      const lookingDownOrDirect = objCy > fb.cy ? m.pitchDeg >= 4 : Math.abs(m.pitchDeg) < 26;
       return alignedHoriz && lookingDownOrDirect && (nearHandPinch || nearFaceOrMouth || obj.bbox.y >= 0.36);
     });
 
@@ -421,6 +375,9 @@ function applyBotContextToLiveObjects(
       gazeDirectedAtObject,
       hasStudyToolsNearby,
       studentHeadDownOrFocused,
+      fineGrainedClass: obj.fineGrainedClass,
+      classificationStatus: obj.classificationStatus,
+      visualEvidence: obj.visualEvidence,
       lang,
     });
 
@@ -448,9 +405,47 @@ function applyBotContextToLiveObjects(
       nowWallMs - (serverVerdict?.updatedAtMs || 0) <= 60_000 &&
       serverVerdict?.interactionSig === localSig;
 
+    const resolvedFineGrained = canApplyServerVerdict && serverVerdict?.fineGrainedClass
+      ? serverVerdict.fineGrainedClass
+      : obj.fineGrainedClass;
+    const resolvedStatus = canApplyServerVerdict && serverVerdict?.classificationStatus
+      ? serverVerdict.classificationStatus
+      : obj.classificationStatus;
+    const resolvedEvidence = canApplyServerVerdict && serverVerdict?.visualEvidence?.length
+      ? serverVerdict.visualEvidence
+      : obj.visualEvidence;
+
+    const resolvedCategory =
+      resolvedFineGrained === 'HANDHELD_CALCULATOR'
+        ? 'calculator'
+        : resolvedFineGrained === 'UNKNOWN_ELECTRONIC_DEVICE'
+          ? 'unknown electronic device'
+          : obj.category;
+    const resolvedLabelVi =
+      resolvedFineGrained === 'HANDHELD_CALCULATOR'
+        ? translateObjectLabelVi('calculator')
+        : resolvedFineGrained === 'UNKNOWN_ELECTRONIC_DEVICE'
+          ? translateObjectLabelVi('unknown electronic device')
+          : obj.labelVi;
+    const resolvedIsPhone = resolvedCategory === 'cell phone';
+    const resolvedIsDistractor =
+      resolvedFineGrained === 'HANDHELD_CALCULATOR' ||
+      resolvedFineGrained === 'UNKNOWN_ELECTRONIC_DEVICE' ||
+      resolvedStatus === 'INSUFFICIENT_EVIDENCE'
+        ? false
+        : canApplyServerVerdict
+          ? serverVerdict!.isDistractor
+          : botEval.isDistractor;
+
     return {
       ...obj,
-      isDistractor: canApplyServerVerdict ? serverVerdict!.isDistractor : botEval.isDistractor,
+      category: resolvedCategory,
+      labelVi: resolvedLabelVi,
+      isPhone: resolvedIsPhone,
+      fineGrainedClass: resolvedFineGrained,
+      classificationStatus: resolvedStatus,
+      visualEvidence: resolvedEvidence,
+      isDistractor: resolvedIsDistractor,
       primaryGroup: canApplyServerVerdict ? serverVerdict!.primaryGroup : botEval.primaryGroup,
       objectRole: canApplyServerVerdict ? serverVerdict!.subRole : botEval.objectRole,
       usageStatus: botEval.usageStatus,
@@ -483,6 +478,7 @@ export function CameraView({
   onUpdateCameraSettings,
   onLiveSeiChange,
   onLiveTimelineSample,
+  onLiveObjectsChange,
 }: CameraViewProps) {
   const lang = storage.settings.lang;
   const camCfg = storage.settings.camera;
@@ -503,11 +499,12 @@ export function CameraView({
   const [statusMsg, setStatusMsg] = useState<string>(
     tr(
       lang,
-      'Sẵn sàng. Bấm Mở Camera hoặc Mô phỏng — độ nhạy cao, khóa 1 người 1 tên, nhận diện tách biệt đồ vật YOLO và cảnh báo cúi đầu >10s.',
-      'Ready. Start Camera or Simulation — high sensitivity, strict 1-to-1 face lock, distinct YOLO object tracking, and >10s head-down alert.'
+      'Sẵn sàng. Bấm Bật camera hoặc Mô phỏng — khóa 1 người 1 tên, nhận diện vật trên tay/mặt và cảnh báo cúi đầu >3 phút.',
+      'Ready. Turn on Camera or Simulation — strict 1-to-1 face lock, hand/face object tracking, and >3 min head-down alert.'
     )
   );
   const [loadingModel, setLoadingModel] = useState(false);
+  const [aiStatusStage, setAiStatusStage] = useState<'warming' | 'face_ready' | 'full'>('warming');
   const [yoloReady, setYoloReady] = useState(false);
   const [devices, setDevices] = useState<{ deviceId: string; label: string }[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
@@ -592,10 +589,15 @@ export function CameraView({
   const lastSharpnessValRef = useRef<number>(26);
   const lastObjectRunRef = useRef<number>(0);
   const lastHandStudyRunRef = useRef<number>(0);
+  const adaptiveBudgetRef = useRef(createAdaptiveBudgetState(155, 140));
   const deskProbeCycleRef = useRef<number>(0);
   const latestHandBoxesRef = useRef<ReturnType<typeof computeHandGripRegions>>([]);
+  const latestFaceZonesRef = useRef<FaceZoneBox[]>([]);
+  const latestDeskZonesRef = useRef<DeskStudyZone[]>([]);
+  const smoothFaceOverlayRef = useRef(createFaceOverlaySmootherState());
   const cachedClassifierStudyRef = useRef<{ item: LiveDetectedObject; expiresAt: number }[]>([]);
   const latestObjectsRef = useRef<LiveDetectedObject[]>([]);
+  const temporalTrackerRef = useRef(createTemporalTrackerState());
   const distractorHoldRef = useRef<Map<string, DistractorHoldState>>(new Map());
   const activeObjectTrackerRef = useRef<
     Map<
@@ -675,22 +677,34 @@ export function CameraView({
         }
       }
 
-      const buildContext = (obj: LiveDetectedObject): ObjectInteractionContext => ({
-        primaryGroup: obj.primaryGroup || 'study_tool',
-        subRole: obj.objectRole || getObjectRole(obj.category),
-        isBeingUsed: Boolean(obj.isBeingUsed),
-        usageStatus: obj.usageStatus || (obj.isDistractor ? 'active_distractor' : 'passive_study'),
-        usageVerdictVi: obj.usageVerdictVi || '',
-        nearHandPinch: Boolean(obj.interactionSignals?.nearHandPinch),
-        nearWrist: Boolean(obj.interactionSignals?.nearWrist),
-        nearFaceOrMouth: Boolean(obj.interactionSignals?.nearFaceOrMouth),
-        gazeDirectedAtObject: Boolean(obj.interactionSignals?.gazeDirectedAtObject),
-        hasStudyToolsNearby: Boolean(obj.interactionSignals?.hasStudyToolsNearby),
-        studentHeadDownOrFocused: Boolean(obj.interactionSignals?.studentHeadDownOrFocused),
-        classContext: currentClassContext,
-        studentName,
-        surfaceSide: obj.surfaceSide,
-      });
+      const buildContext = (obj: LiveDetectedObject, includeCrop: boolean): ObjectInteractionContext => {
+        const needsCrop =
+          includeCrop &&
+          (obj.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE' ||
+            obj.classificationStatus !== 'CONFIRMED' ||
+            obj.category === 'cell phone' ||
+            obj.category === 'calculator');
+        return {
+          primaryGroup: obj.primaryGroup || 'study_tool',
+          subRole: obj.objectRole || getObjectRole(obj.category),
+          isBeingUsed: Boolean(obj.isBeingUsed),
+          usageStatus: obj.usageStatus || (obj.isDistractor ? 'active_distractor' : 'passive_study'),
+          usageVerdictVi: obj.usageVerdictVi || '',
+          nearHandPinch: Boolean(obj.interactionSignals?.nearHandPinch),
+          nearWrist: Boolean(obj.interactionSignals?.nearWrist),
+          nearFaceOrMouth: Boolean(obj.interactionSignals?.nearFaceOrMouth),
+          gazeDirectedAtObject: Boolean(obj.interactionSignals?.gazeDirectedAtObject),
+          hasStudyToolsNearby: Boolean(obj.interactionSignals?.hasStudyToolsNearby),
+          studentHeadDownOrFocused: Boolean(obj.interactionSignals?.studentHeadDownOrFocused),
+          classContext: currentClassContext,
+          studentName,
+          surfaceSide: obj.surfaceSide,
+          fineGrainedClass: obj.fineGrainedClass,
+          classificationStatus: obj.classificationStatus,
+          visualEvidence: obj.visualEvidence,
+          imageCropDataUrl: needsCrop ? captureNormalizedRoiCrop(videoRef.current, obj.bbox) : undefined,
+        };
+      };
 
       for (const [key, obj] of bestPerKey.entries()) {
         const existingTrack = tracker.get(key);
@@ -714,7 +728,7 @@ export function CameraView({
               isDistractor: obj.isDistractor,
               incrementCount: true,
               currentlyInFrame: true,
-              interactionContext: buildContext(obj),
+              interactionContext: buildContext(obj, true),
             });
           }
         } else {
@@ -737,7 +751,7 @@ export function CameraView({
               isDistractor: obj.isDistractor,
               incrementCount: false,
               currentlyInFrame: true,
-              interactionContext: buildContext(obj),
+              interactionContext: buildContext(obj, true),
             });
           }
         }
@@ -824,7 +838,7 @@ export function CameraView({
               ? 'face'
               : 'manual',
         series,
-        notes: `Đo 1-1 (${samples.length} mẫu) · ${uncommitted} mất tập trung (${acc.yawn.yawnCount} ngáp >=0.5s, ${acc.alertsTriggered} cảnh báo mốc 5)${distractorNote}.`.slice(0, 500),
+        notes: `Đo 1-1 (${samples.length} mẫu) · ${uncommitted} mất tập trung (${acc.yawn.yawnCount} ngáp >=7s, ${acc.alertsTriggered} cảnh báo mốc 5)${distractorNote}.`.slice(0, 500),
       };
 
       items.push({
@@ -891,9 +905,14 @@ export function CameraView({
       activeObjectTrackerRef.current.clear();
       distractorHoldRef.current.clear();
       latestHandBoxesRef.current = [];
+      latestFaceZonesRef.current = [];
+      latestDeskZonesRef.current = [];
+      smoothFaceOverlayRef.current = createFaceOverlaySmootherState();
       cachedClassifierStudyRef.current = [];
       latestObjectsRef.current = [];
+      temporalTrackerRef.current = createTemporalTrackerState();
       setLiveObjects([]);
+      onLiveObjectsChange?.([]);
       if (remainingObjKeys.length > 0 && onMarkObjectsExited) {
         void onMarkObjectsExited(remainingObjKeys);
       }
@@ -939,34 +958,7 @@ export function CameraView({
     return () => {
       cancelAnimationFrame(rafRef.current);
       if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
-      if (landmarkerRef.current) {
-        try {
-          landmarkerRef.current.close();
-        } catch {
-          // ignore
-        }
-      }
-      if (objectDetectorRef.current) {
-        try {
-          objectDetectorRef.current.close();
-        } catch {
-          // ignore
-        }
-      }
-      if (handLandmarkerRef.current) {
-        try {
-          handLandmarkerRef.current.close();
-        } catch {
-          // ignore
-        }
-      }
-      if (imageClassifierRef.current) {
-        try {
-          imageClassifierRef.current.close();
-        } catch {
-          // ignore
-        }
-      }
+      // Shared MediaPipe VIDEO singletons in aiModelRegistry stay cached across view switches
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -1027,7 +1019,9 @@ export function CameraView({
         return true;
       });
 
-      // 1. Assign persistent spatial Track IDs before identity matching
+      // 1. Assign persistent spatial Track IDs + update 3-zone spatial anchors
+      latestFaceZonesRef.current = computeFaceZones(faces);
+      latestDeskZonesRef.current = computeDeskZones(latestFaceZonesRef.current);
       const { faceTrackIds, bounds, sigs } = matchFacesToPersistentTracks({
         faces,
         prevTracks: prevTracksRef.current,
@@ -1129,6 +1123,7 @@ export function CameraView({
           headDown: createHeadDownTracker(),
           lookAway: { turnedSinceMs: null, lastTurnedAtMs: 0, latched: false, cooldownUntilMs: 0 },
           blinkIrregularity: { unusualSinceMs: null, lastUnusualAtMs: 0, latched: false, cooldownUntilMs: 0 },
+          headPoseSmooth: null,
           samples: [],
         });
 
@@ -1254,11 +1249,11 @@ export function CameraView({
               lastSig: sig,
             });
 
-            if (shouldEnrollNew && sig && !slot.creating && now - slot.lastSigAt >= 90) {
+            if (shouldEnrollNew && sig && !slot.creating && now - slot.lastSigAt >= 75) {
               slot.sigs.push(sig);
               slot.lastSigAt = now;
 
-              if (slot.sigs.length >= 12) {
+              if (slot.sigs.length >= 8) {
                 const centroid = computeCentroidSignature(slot.sigs) || sig;
 
                 // Anti-duplicate guard 1: check against ALL stored profiles in Storage
@@ -1267,8 +1262,20 @@ export function CameraView({
                 const recentMatch = recentCreatedRef.current.find(
                   (r) => computeSignatureDistance(centroid, r.sig) <= 0.175
                 );
+                // Anti-duplicate guard 3: check against concurrently resolved neighbor slots
+                const siblingSlotMatch = pendingSlotsRef.current.find(
+                  (other) =>
+                    other !== slot &&
+                    other.resolvedStudent &&
+                    other.sigs.length >= 4 &&
+                    computeSignatureDistance(
+                      centroid,
+                      computeCentroidSignature(other.sigs) || centroid
+                    ) <= 0.175
+                );
 
-                const duplicateProfile = existingMatch?.student || recentMatch?.student || null;
+                const duplicateProfile =
+                  existingMatch?.student || recentMatch?.student || siblingSlotMatch?.resolvedStudent || null;
 
                 if (duplicateProfile) {
                   if (!usedIdsInFrame.has(duplicateProfile.id)) {
@@ -1282,7 +1289,7 @@ export function CameraView({
                     perFaceRef.current[matchedStudent.id] = activeAcc;
                   } else {
                     // Already assigned to another face in frame -> keep scanning without creating duplicate
-                    slot.sigs = slot.sigs.slice(-6);
+                    slot.sigs = slot.sigs.slice(-5);
                   }
                 } else {
                   slot.creating = true;
@@ -1298,7 +1305,7 @@ export function CameraView({
                   while (usedNums.has(nextLabelNum)) nextLabelNum += 1;
 
                   const suggestedName = tr(lang, `Người mới #${nextLabelNum}`, `New Person #${nextLabelNum}`);
-                  const sigsToSave = slot.sigs.slice(0, 12);
+                  const sigsToSave = slot.sigs.slice(0, 8);
                   const targetSlot = slot;
 
                   void onAutoRegisterPerson(suggestedName, sigsToSave)
@@ -1381,13 +1388,33 @@ export function CameraView({
           }
         };
 
-        const sensMult = [1.05, 0.84, 0.68, 0.54][st.settings.camera.sensitivity] ?? 0.84;
-        const headDownThreshold =
-          (matchedStudent?.habitBaseline.thrLookPitch ?? 18) *
-          (st.classContext === 'note_taking' ? 1.25 : 0.72) *
-          sensMult;
+        const poseThresholds = resolveHeadPoseThresholds({
+          baseline: matchedStudent?.habitBaseline,
+          sensitivity: st.settings.camera.sensitivity,
+          context: st.classContext,
+        });
 
-        // 5. Biometric preview -> Head-down > 10s timer -> Full SEI scoring
+        // Smooth 3D head pose lightly via EMA per track so transient 1-frame noise does not jitter angles
+        const rawPose = computeHeadPose(pts);
+        const prevPose = activeAcc.headPoseSmooth;
+        const smoothPose = prevPose
+          ? {
+              yaw: Number((0.38 * rawPose.yaw + 0.62 * prevPose.yaw).toFixed(1)),
+              pitch: Number((0.38 * rawPose.pitch + 0.62 * prevPose.pitch).toFixed(1)),
+              roll: Number((0.38 * rawPose.roll + 0.62 * prevPose.roll).toFixed(1)),
+            }
+          : rawPose;
+        activeAcc.headPoseSmooth = smoothPose;
+
+        const headDownEval = evaluateHeadDown({
+          tracker: activeAcc.headDown,
+          pitchDeg: smoothPose.pitch,
+          pitchThreshold: poseThresholds.headDownPitchLimit,
+          context: st.classContext,
+          now,
+        });
+
+        // 5. Biometric preview using calibrated 3D pose & timers
         const quickPreview = scoreFaceMetrics({
           faceIndex: idx,
           trackId,
@@ -1409,14 +1436,10 @@ export function CameraView({
           yawnHoldMs: yawnEval.yawnHoldMs,
           yawnCount: activeAcc.yawn.yawnCount,
           yawnActive: yawnEval.isYawningNow,
-        });
-
-        const headDownEval = evaluateHeadDown({
-          tracker: activeAcc.headDown,
-          pitchDeg: quickPreview.pitchDeg,
-          pitchThreshold: headDownThreshold,
-          context: st.classContext,
-          now,
+          headDownHoldMs: headDownEval.headDownHoldMs,
+          headDownActive: headDownEval.headDownTriggered,
+          yawDegOverride: smoothPose.yaw,
+          pitchDegOverride: smoothPose.pitch,
         });
 
         const eyeClosureEval = evaluateEyeClosure({
@@ -1426,7 +1449,9 @@ export function CameraView({
           now,
         });
 
-        const isTurnedAway = Math.abs(quickPreview.yawDeg) > 22 || quickPreview.pitchDeg < -16;
+        const isTurnedAway =
+          Math.abs(smoothPose.yaw) > poseThresholds.yawLimit ||
+          smoothPose.pitch < -poseThresholds.lookUpPitchLimit;
         const lookAwayEval = evaluateLookAway({
           tracker: activeAcc.lookAway,
           isTurned: isTurnedAway,
@@ -1476,6 +1501,10 @@ export function CameraView({
           yawnActive: yawnEval.isYawningNow,
           headDownHoldMs: headDownEval.headDownHoldMs,
           headDownActive: headDownEval.headDownTriggered,
+          lookAwayHoldMs: lookAwayEval.lookAwayHoldMs,
+          lookAwayActive: lookAwayEval.lookAwayTriggered,
+          yawDegOverride: smoothPose.yaw,
+          pitchDegOverride: smoothPose.pitch,
           studyObjectsInFrame: activeStudyObjectsInFrame,
         });
 
@@ -1485,9 +1514,13 @@ export function CameraView({
           activeAcc.distractActive = true;
         }
 
-        // Head bowed down > 3 minutes (during lecture/qa) fires as 1 episode
+        // Head bowed down > 3 minutes (during lecture/qa, >= ~35°) fires as 1 episode
         if (headDownEval.headDownTriggered && scored.calibrated) {
-          recordDistractionEpisode('HEAD_DOWN', 'Cúi đầu quá 3 phút — 1 lần mất tập trung', scored.sei);
+          recordDistractionEpisode(
+            'HEAD_DOWN',
+            `Cúi đầu quá 3 phút (>= ${poseThresholds.headDownPitchLimit}°) — 1 lần mất tập trung`,
+            scored.sei
+          );
           if (st.settings.soundEnabled) playAlertBeep(2);
           activeAcc.distractActive = true;
         }
@@ -1498,9 +1531,13 @@ export function CameraView({
           activeAcc.distractActive = true;
         }
 
-        // Look away >= 45s fires 1 episode
+        // Look away >= 45s (> ~35° yaw) fires 1 episode
         if (lookAwayEval.lookAwayTriggered && scored.calibrated) {
-          recordDistractionEpisode('LOOK_AWAY', 'Quay mặt đi hướng khác quá 45 giây — mất tập trung', scored.sei);
+          recordDistractionEpisode(
+            'LOOK_AWAY',
+            `Quay mặt đi hướng khác quá 45 giây (> ${poseThresholds.yawLimit}°) — mất tập trung`,
+            scored.sei
+          );
           activeAcc.distractActive = true;
         }
 
@@ -1545,6 +1582,7 @@ export function CameraView({
           yawnCount: activeAcc.yawn.yawnCount,
           jawOpenScore: yawnEval.jawOpenScore,
           headDownHoldMs: headDownEval.headDownHoldMs,
+          lookAwayHoldMs: lookAwayEval.lookAwayHoldMs,
         };
       });
 
@@ -1704,6 +1742,7 @@ export function CameraView({
         setFps(fpsTimestampsRef.current.length);
         setLiveList(metricsList);
         setLiveObjects(enrichedObjects);
+        onLiveObjectsChange?.(enrichedObjects);
 
         const activeProfileCount = Object.values(perFaceRef.current).filter((a) => Boolean(a.studentId)).length;
         const currentMeasured = Math.max(activeProfileCount, metricsList.length);
@@ -1745,13 +1784,20 @@ export function CameraView({
         const ctx = cv.getContext('2d');
         if (ctx) {
           const mirrored = currentMode === 'simulation' || fMode === 'user';
-          drawFaceOverlay(ctx, width, height, faces, metricsList, enrichedObjects, {
+          const { smoothedFaces, smoothedBounds } = smoothFacesForOverlay({
+            stateMap: smoothFaceOverlayRef.current,
+            faces,
+            faceTrackIds,
+            nowMs: now,
+          });
+          drawFaceOverlay(ctx, width, height, smoothedFaces, metricsList, enrichedObjects, {
             showBox: boxOn,
             showPersonBox: personOn,
             showObjects: objsOn,
             showNumbersOnFrame: numOn,
-            activeFaceIdx: Math.min(activeIdx, Math.max(0, faces.length - 1)),
+            activeFaceIdx: Math.min(activeIdx, Math.max(0, smoothedFaces.length - 1)),
             mirrored,
+            smoothedBounds,
           });
         }
       }
@@ -1774,8 +1820,8 @@ export function CameraView({
     setStatusMsg(
       tr(
         lang,
-        'Đang mở camera và nạp mô hình đa khuôn mặt + nhận diện vật thể YOLO...',
-        'Opening camera and loading Multi-Face + YOLO Object Detector...'
+        'Đang mở camera tức thì...',
+        'Opening camera immediately...'
       )
     );
     try {
@@ -1791,131 +1837,18 @@ export function CameraView({
       streamRef.current = stream;
 
       if (navigator.mediaDevices.enumerateDevices) {
-        const list = (await navigator.mediaDevices.enumerateDevices())
-          .filter((d) => d.kind === 'videoinput')
-          .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` }));
-        setDevices(list);
+        void navigator.mediaDevices.enumerateDevices().then((all) => {
+          const list = all
+            .filter((d) => d.kind === 'videoinput')
+            .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` }));
+          setDevices(list);
+        }).catch(() => {});
       }
 
       const vid = videoRef.current;
       if (!vid) throw new Error('Video element missing');
       vid.srcObject = stream;
       await vid.play();
-
-      const fileset = await FilesetResolver.forVisionTasks('/wasm');
-
-      if (!landmarkerRef.current) {
-        try {
-          landmarkerRef.current = await FaceLandmarker.createFromOptions(fileset, {
-            baseOptions: {
-              modelAssetPath:
-                'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-              delegate: camCfg.delegate,
-            },
-            runningMode: 'VIDEO',
-            numFaces: camCfg.maxFaces,
-            minFaceDetectionConfidence: 0.42,
-            minFacePresenceConfidence: 0.42,
-            minTrackingConfidence: 0.42,
-            outputFaceBlendshapes: true,
-          });
-        } catch {
-          landmarkerRef.current = await FaceLandmarker.createFromOptions(fileset, {
-            baseOptions: {
-              modelAssetPath:
-                'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-              delegate: 'CPU',
-            },
-            runningMode: 'VIDEO',
-            numFaces: camCfg.maxFaces,
-            minFaceDetectionConfidence: 0.42,
-            minFacePresenceConfidence: 0.42,
-            minTrackingConfidence: 0.42,
-            outputFaceBlendshapes: true,
-          });
-        }
-      }
-
-      // Load higher-accuracy COCO ObjectDetector (efficientdet_lite2 -> lite0 fallback) + HandLandmarker + ImageClassifier for reliable pen & study-item recognition
-      if (!objectDetectorRef.current) {
-        const modelUrls = [
-          'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/float16/latest/efficientdet_lite2.tflite',
-          'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite',
-        ];
-        let loaded = false;
-        for (const modelUrl of modelUrls) {
-          if (loaded) break;
-          for (const del of [camCfg.delegate, 'CPU'] as const) {
-            try {
-              objectDetectorRef.current = await ObjectDetector.createFromOptions(fileset, {
-                baseOptions: {
-                  modelAssetPath: modelUrl,
-                  delegate: del,
-                },
-                runningMode: 'VIDEO',
-                scoreThreshold: 0.11,
-                maxResults: 28,
-              });
-              loaded = true;
-              break;
-            } catch {
-              // try next fallback
-            }
-          }
-        }
-        setYoloReady(loaded);
-      } else {
-        setYoloReady(true);
-      }
-
-      if (!handLandmarkerRef.current) {
-        for (const del of [camCfg.delegate, 'CPU'] as const) {
-          try {
-            handLandmarkerRef.current = await HandLandmarker.createFromOptions(fileset, {
-              baseOptions: {
-                modelAssetPath:
-                  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-                delegate: del,
-              },
-              runningMode: 'VIDEO',
-              numHands: 2,
-              minHandDetectionConfidence: 0.35,
-              minHandPresenceConfidence: 0.35,
-              minTrackingConfidence: 0.35,
-            });
-            break;
-          } catch {
-            // optional helper fallback
-          }
-        }
-      }
-
-      if (!imageClassifierRef.current) {
-        const clsUrls = [
-          'https://storage.googleapis.com/mediapipe-models/image_classifier/efficientnet_lite2/float32/1/efficientnet_lite2.tflite',
-          'https://storage.googleapis.com/mediapipe-models/image_classifier/efficientnet_lite0/float32/1/efficientnet_lite0.tflite',
-        ];
-        let clsLoaded = false;
-        for (const clsUrl of clsUrls) {
-          if (clsLoaded) break;
-          for (const del of [camCfg.delegate, 'CPU'] as const) {
-            try {
-              imageClassifierRef.current = await ImageClassifier.createFromOptions(fileset, {
-                baseOptions: {
-                  modelAssetPath: clsUrl,
-                  delegate: del,
-                },
-                runningMode: 'VIDEO',
-                maxResults: 6,
-              });
-              clsLoaded = true;
-              break;
-            } catch {
-              // optional helper fallback
-            }
-          }
-        }
-      }
 
       startedAtRef.current = new Date().toISOString();
       calibrationFramesRef.current = 0;
@@ -1925,27 +1858,88 @@ export function CameraView({
       lastBrightnessProbeRef.current = 0;
       lastObjectRunRef.current = 0;
       lastHandStudyRunRef.current = 0;
+      adaptiveBudgetRef.current = createAdaptiveBudgetState(155, 140);
       latestHandBoxesRef.current = [];
+      latestFaceZonesRef.current = [];
+      latestDeskZonesRef.current = computeDeskZones([]);
+      smoothFaceOverlayRef.current = createFaceOverlaySmootherState();
       cachedClassifierStudyRef.current = [];
       distractorHoldRef.current.clear();
       setSeiHistory([]);
       setDistractionBanner('');
       setDistractorObjectBanner('');
+
+      // Show live camera feed immediately while AI attaches from background cache / parallel loaders
       setMode('webcam');
       setLoadingModel(false);
-      setStatusMsg(
-        tr(
-          lang,
-          'Đang đo trực tiếp: Đồ dùng học tập (Bút viết, Sách/Vở, Thước, Laptop...) là AN TOÀN & đang tập trung; vật gây xao nhãng xuất hiện 2 giây tính 1 lần mất tập trung.',
-          'Live tracking: Study items (Pen, Book, Ruler, Laptop...) count as SAFE & Focused; distracting objects visible for 2s count as 1 distraction.'
-        )
-      );
+
+      const attachVisionModels = async () => {
+        const hasInitialAll =
+          Boolean(landmarkerRef.current) &&
+          Boolean(objectDetectorRef.current) &&
+          Boolean(handLandmarkerRef.current) &&
+          Boolean(imageClassifierRef.current);
+
+        setAiStatusStage(
+          hasInitialAll ? 'full' : landmarkerRef.current ? 'face_ready' : 'warming'
+        );
+
+        const facePromise = (async () => {
+          const fm = await createVideoFaceLandmarker({
+            delegate: camCfg.delegate,
+            maxFaces: camCfg.maxFaces,
+          });
+          if (streamRef.current === stream) {
+            landmarkerRef.current = fm;
+            setAiStatusStage((prev) => (prev === 'warming' ? 'face_ready' : prev));
+          }
+        })();
+
+        const auxPromise = Promise.allSettled([
+          createVideoObjectDetectorSafe(camCfg.delegate),
+          createVideoHandLandmarkerSafe(camCfg.delegate),
+          createVideoImageClassifierSafe(camCfg.delegate),
+        ]).then(([objRes, handRes, clsRes]) => {
+          if (streamRef.current !== stream) return;
+          if (objRes.status === 'fulfilled') objectDetectorRef.current = objRes.value;
+          if (handRes.status === 'fulfilled') handLandmarkerRef.current = handRes.value;
+          if (clsRes.status === 'fulfilled') imageClassifierRef.current = clsRes.value;
+          setYoloReady(Boolean(objectDetectorRef.current));
+        });
+
+        await Promise.allSettled([facePromise, auxPromise]);
+        if (streamRef.current === stream) {
+          setAiStatusStage('full');
+          setStatusMsg(
+            tr(
+              lang,
+              'Đang đo đa mặt (4–8 người) & lọc vật thể 3 vùng (Tay · Mặt · Bàn học).',
+              'Live 4–8 multi-face lock & 3-zone (Hand · Face · Desk) object filtering.'
+            )
+          );
+        }
+      };
+
+      void attachVisionModels();
+
+      const DESK_IGNORED_FURNITURE = new Set([
+        'chair',
+        'couch',
+        'bed',
+        'dining table',
+        'refrigerator',
+        'sink',
+        'toilet',
+        'oven',
+        'microwave',
+      ]);
 
       const tick = () => {
-        if (!streamRef.current || !videoRef.current || !landmarkerRef.current) return;
+        if (!streamRef.current || !videoRef.current) return;
         const v = videoRef.current;
         if (v.readyState >= 2 && v.videoWidth > 0) {
           const now = performance.now();
+          const frameStartMs = now;
           let brightness = lastBrightnessValRef.current;
           let sharpness = lastSharpnessValRef.current;
           const probe = probeCanvasRef.current;
@@ -1969,8 +1963,8 @@ export function CameraView({
             }
           }
 
-          // Detect hands + ImageNet universal/stationery ROIs + Dual-sided Phone Surface at ~3.5 Hz (every 280ms)
-          if (now - lastHandStudyRunRef.current >= 280) {
+          // Adaptive FPS pacing for HandLandmarker + ROI Surface/Pen/Classifier so FaceLandmarker stays ultra-smooth
+          if (now - lastHandStudyRunRef.current >= adaptiveBudgetRef.current.handIntervalMs) {
             lastHandStudyRunRef.current = now;
             if (handLandmarkerRef.current) {
               try {
@@ -1994,6 +1988,7 @@ export function CameraView({
               for (const probeRoi of roiProbes) {
                 try {
                   const surface = analyzePhoneSurfaceSignals(v, probeRoi.box);
+                  const penSignal = !probeRoi.isWristProbe ? analyzePenPencilSignals(v, probeRoi.box) : null;
                   let cats: { categoryName?: string; score?: number }[] = [];
                   if (imageClassifierRef.current) {
                     const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
@@ -2002,14 +1997,114 @@ export function CameraView({
                     cats = clsRes.classifications?.[0]?.categories || [];
                   }
 
-                  const studyHit = extractStudyItemFromImageNet(cats, 0.10);
+                  const studyHit = extractStudyItemFromImageNet(cats, 0.14);
                   const isHardStationery = studyHit && STUDY_TOOL_CATEGORIES.has(studyHit.category);
+                  const maxPhoneSurface = Math.max(surface.backScore, surface.frontScore);
+                  const nonSkinSurface = (surface.skinRatio ?? 0) < 0.42;
+
+                  // Dedicated Pen / Pencil grip check before device heuristics
+                  if (
+                    penSignal &&
+                    penSignal.detected &&
+                    Math.max(penSignal.penScore, penSignal.pencilScore) >= 0.52 &&
+                    maxPhoneSurface < 0.58 &&
+                    surface.calculatorScore < 0.52 &&
+                    surface.rubikScore < 0.62
+                  ) {
+                    const penCat = penSignal.kind === 'pencil' ? 'pencil' : 'pen';
+                    const rawScore = Math.max(penSignal.penScore, penSignal.pencilScore);
+                    newCachedItems.push({
+                      item: {
+                        key: toObjectStorageKey(penCat),
+                        category: penCat,
+                        labelVi: translateObjectLabelVi(penCat),
+                        confidence: Number(Math.min(0.92, 0.52 + rawScore * 0.36).toFixed(3)),
+                        detectionConfidence: Number(rawScore.toFixed(3)),
+                        classificationConfidence: Number(Math.min(0.92, 0.54 + rawScore * 0.35).toFixed(3)),
+                        fineGrainedClass: 'OTHER_OBJECT',
+                        classificationStatus: 'CONFIRMED',
+                        visualEvidence: penSignal.visualEvidence.slice(0, 5),
+                        isPhone: false,
+                        isDistractor: false,
+                        interactionZone: 'hand',
+                        bbox: probeRoi.box,
+                      },
+                      expiresAt: now + 1100,
+                    });
+                    break;
+                  }
+
+                  // Rubik's Cube (Đồ chơi) in hand ROI (triggers 2s distraction alert)
+                  if (
+                    !probeRoi.isWristProbe &&
+                    nonSkinSurface &&
+                    surface.rubikScore >= 0.64 &&
+                    surface.rubikScore >= Math.max(surface.calculatorScore, maxPhoneSurface)
+                  ) {
+                    newCachedItems.push({
+                      item: {
+                        key: toObjectStorageKey('rubik cube'),
+                        category: 'rubik cube',
+                        labelVi: translateObjectLabelVi('rubik cube'),
+                        confidence: Number(Math.min(0.95, 0.54 + surface.rubikScore * 0.4).toFixed(3)),
+                        detectionConfidence: Number(surface.rubikScore.toFixed(3)),
+                        classificationConfidence: Number(
+                          Math.min(0.95, 0.55 + surface.rubikScore * 0.4).toFixed(3)
+                        ),
+                        fineGrainedClass: 'OTHER_OBJECT',
+                        classificationStatus: 'CONFIRMED',
+                        visualEvidence: surface.visualEvidence.slice(0, 6),
+                        isPhone: false,
+                        isDistractor: true,
+                        interactionZone: 'hand',
+                        bbox: probeRoi.box,
+                      },
+                      expiresAt: now + 1100,
+                    });
+                    break;
+                  }
+
+                  // Fine-grained calculator guard: requires physical keypad + non-skin body
+                  if (
+                    !probeRoi.isWristProbe &&
+                    !isHardStationery &&
+                    nonSkinSurface &&
+                    surface.calculatorScore >= 0.52 &&
+                    surface.calculatorScore >= maxPhoneSurface + 0.04
+                  ) {
+                    newCachedItems.push({
+                      item: {
+                        key: toObjectStorageKey('calculator'),
+                        category: 'calculator',
+                        labelVi: translateObjectLabelVi('calculator'),
+                        confidence: Number(
+                          Math.min(0.94, 0.56 + surface.calculatorScore * 0.36).toFixed(3)
+                        ),
+                        detectionConfidence: Number(surface.calculatorScore.toFixed(3)),
+                        classificationConfidence: Number(
+                          Math.min(0.95, 0.55 + surface.calculatorScore * 0.4).toFixed(3)
+                        ),
+                        fineGrainedClass: 'HANDHELD_CALCULATOR',
+                        classificationStatus: 'CONFIRMED',
+                        visualEvidence: surface.visualEvidence.slice(0, 6),
+                        isPhone: false,
+                        isDistractor: false,
+                        interactionZone: 'hand',
+                        bbox: probeRoi.box,
+                      },
+                      expiresAt: now + 1150,
+                    });
+                    break;
+                  }
 
                   if (
                     !probeRoi.isWristProbe &&
                     !isHardStationery &&
-                    ((surface.backScore >= 0.50 && surface.backScore >= surface.frontScore) ||
-                      surface.frontScore >= 0.52)
+                    nonSkinSurface &&
+                    surface.calculatorScore < 0.46 &&
+                    maxPhoneSurface >= surface.calculatorScore + 0.08 &&
+                    ((surface.backScore >= 0.54 && surface.backScore >= surface.frontScore) ||
+                      surface.frontScore >= 0.56)
                   ) {
                     const side = surface.backScore >= surface.frontScore ? 'back' : 'front';
                     newCachedItems.push({
@@ -2018,11 +2113,19 @@ export function CameraView({
                         category: 'cell phone',
                         labelVi: formatPhoneLabelWithSide(side, lang),
                         confidence: Number(
-                          Math.min(0.94, 0.58 + Math.max(surface.backScore, surface.frontScore) * 0.34).toFixed(3)
+                          Math.min(0.94, 0.58 + maxPhoneSurface * 0.34).toFixed(3)
                         ),
+                        detectionConfidence: Number(maxPhoneSurface.toFixed(3)),
+                        classificationConfidence: Number(
+                          Math.min(0.95, 0.56 + maxPhoneSurface * 0.38).toFixed(3)
+                        ),
+                        fineGrainedClass: 'SMARTPHONE',
+                        classificationStatus: 'CONFIRMED',
+                        visualEvidence: surface.visualEvidence.slice(0, 6),
                         isPhone: true,
                         surfaceSide: side,
                         isDistractor: true,
+                        interactionZone: 'hand',
                         bbox: probeRoi.box,
                       },
                       expiresAt: now + 1100,
@@ -2032,27 +2135,64 @@ export function CameraView({
 
                   const uni = extractUniversalImageNetObject(
                     cats,
-                    0.10,
-                    probeRoi.isWristProbe ? 0.25 : 0.20,
+                    0.18,
+                    probeRoi.isWristProbe ? 0.30 : 0.28,
                     probeRoi.box
                   );
                   if (uni && uni.category !== 'person') {
                     if (probeRoi.isWristProbe && !['smartwatch', 'watch'].includes(uni.category)) {
                       continue;
                     }
-                    const isPhoneHit = uni.category === 'cell phone';
+                    if (
+                      uni.category === 'calculator' &&
+                      !((nonSkinSurface && surface.calculatorScore >= 0.46) || uni.score >= 0.34)
+                    ) {
+                      continue;
+                    }
+                    const overrideToRubik =
+                      !probeRoi.isWristProbe &&
+                      nonSkinSurface &&
+                      ['puzzle toy', 'sports ball', 'wall clock', 'clock'].includes(uni.category) &&
+                      surface.rubikScore >= 0.56;
+                    const overrideToCalc =
+                      !overrideToRubik &&
+                      nonSkinSurface &&
+                      uni.category === 'cell phone' &&
+                      surface.calculatorScore >= 0.50 &&
+                      surface.calculatorScore >= maxPhoneSurface + 0.04;
+                    const finalCat = overrideToRubik
+                      ? 'rubik cube'
+                      : overrideToCalc
+                        ? 'calculator'
+                        : uni.category;
+                    const isPhoneHit = finalCat === 'cell phone';
                     const side = isPhoneHit ? surface.surfaceSide : undefined;
                     newCachedItems.push({
                       item: {
-                        key: toObjectStorageKey(uni.category),
-                        category: uni.category,
+                        key: toObjectStorageKey(finalCat),
+                        category: finalCat,
                         labelVi: isPhoneHit
                           ? formatPhoneLabelWithSide(side, lang)
-                          : (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
+                          : overrideToRubik
+                            ? translateObjectLabelVi('rubik cube')
+                            : overrideToCalc
+                              ? translateObjectLabelVi('calculator')
+                              : (uni.labelVi || translateObjectLabelVi(finalCat)).slice(0, 64),
                         confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
+                        detectionConfidence: Number(uni.score.toFixed(3)),
+                        classificationConfidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
+                        fineGrainedClass:
+                          finalCat === 'calculator'
+                            ? 'HANDHELD_CALCULATOR'
+                            : isPhoneHit
+                              ? 'SMARTPHONE'
+                              : 'OTHER_OBJECT',
+                        classificationStatus: 'CONFIRMED',
+                        visualEvidence: surface.visualEvidence.slice(0, 6),
                         isPhone: isPhoneHit,
                         surfaceSide: side,
-                        isDistractor: !uni.isStudy,
+                        isDistractor: overrideToRubik ? true : overrideToCalc ? false : !uni.isStudy,
+                        interactionZone: 'hand',
                         bbox: probeRoi.box,
                       },
                       expiresAt: now + 1200,
@@ -2064,45 +2204,58 @@ export function CameraView({
               }
             }
 
-            // Rotating sub-region probe across desk zones & upper room background (small tools + wall paintings / plants)
-            if (imageClassifierRef.current) {
-              const probeCycle = deskProbeCycleRef.current % 4;
-              deskProbeCycleRef.current = probeCycle + 1;
-              const zoneBoxes = [
-                { x: 0.18, y: 0.34, width: 0.64, height: 0.60 }, // Center desk
-                { x: 0.04, y: 0.38, width: 0.44, height: 0.56 }, // Left desk
-                { x: 0.52, y: 0.38, width: 0.44, height: 0.56 }, // Right desk
-                { x: 0.08, y: 0.04, width: 0.84, height: 0.38 }, // Upper background decor (paintings, plants, wall clock)
-              ];
-              const zBox = zoneBoxes[probeCycle];
+            // Probe active student Face/Head zones ONLY for worn/ear-adjacent items (never surface-probe bare face as calculator/rubik)
+            if (imageClassifierRef.current && latestFaceZonesRef.current.length > 0) {
+              const faceZones = latestFaceZonesRef.current;
+              const probeIdx = deskProbeCycleRef.current % faceZones.length;
+              deskProbeCycleRef.current = probeIdx + 1;
+              const fBox = faceZones[probeIdx];
               try {
                 const clsRes = imageClassifierRef.current.classifyForVideo(v, now, {
-                  regionOfInterest: toSafeRoi(zBox, 0),
+                  regionOfInterest: toSafeRoi(fBox, 0),
                 });
                 const cats = clsRes.classifications?.[0]?.categories || [];
-                const surface = analyzePhoneSurfaceSignals(v, zBox);
-                const uni = extractUniversalImageNetObject(cats, 0.11, 0.24, zBox);
-                if (uni && uni.category !== 'person') {
+                const faceAllowedCats = new Set([
+                  'cell phone',
+                  'glasses',
+                  'headphones',
+                  'wireless earbuds',
+                  'bottle',
+                  'cup',
+                ]);
+                const uni = extractUniversalImageNetObject(cats, 0.28, 0.38, fBox);
+                if (uni && faceAllowedCats.has(uni.category)) {
+                  const surface = analyzePhoneSurfaceSignals(v, fBox);
+                  const maxPhoneSurface = Math.max(surface.backScore, surface.frontScore);
                   const isPhoneHit = uni.category === 'cell phone';
-                  const side = isPhoneHit ? surface.surfaceSide : undefined;
-                  newCachedItems.push({
-                    item: {
-                      key: toObjectStorageKey(uni.category),
-                      category: uni.category,
-                      labelVi: isPhoneHit
-                        ? formatPhoneLabelWithSide(side, lang)
-                        : (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
-                      confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
-                      isPhone: isPhoneHit,
-                      surfaceSide: side,
-                      isDistractor: !uni.isStudy,
-                      bbox: zBox,
-                    },
-                    expiresAt: now + 1150,
-                  });
+                  // Only allow phone on face ROI when skin doesn't dominate AND phone evidence is strong
+                  if (!isPhoneHit || ((surface.skinRatio ?? 0) < 0.36 && (uni.score >= 0.42 || maxPhoneSurface >= 0.56))) {
+                    const side = isPhoneHit ? surface.surfaceSide : undefined;
+                    newCachedItems.push({
+                      item: {
+                        key: toObjectStorageKey(uni.category),
+                        category: uni.category,
+                        labelVi: isPhoneHit
+                          ? formatPhoneLabelWithSide(side, lang)
+                          : (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
+                        confidence: Number(Math.min(0.95, uni.score * 1.25 + 0.34).toFixed(3)),
+                        detectionConfidence: Number(uni.score.toFixed(3)),
+                        classificationConfidence: Number(Math.min(0.95, uni.score * 1.25 + 0.34).toFixed(3)),
+                        fineGrainedClass: isPhoneHit ? 'SMARTPHONE' : 'OTHER_OBJECT',
+                        classificationStatus: 'CONFIRMED',
+                        visualEvidence: isPhoneHit ? surface.visualEvidence.slice(0, 5) : [`face_accessory:${uni.category}`],
+                        isPhone: isPhoneHit,
+                        surfaceSide: side,
+                        isDistractor: !uni.isStudy,
+                        interactionZone: 'face',
+                        bbox: fBox,
+                      },
+                      expiresAt: now + 1050,
+                    });
+                  }
                 }
               } catch {
-                // Ignore zone probe error
+                // Ignore face ROI probe error
               }
             }
 
@@ -2116,13 +2269,16 @@ export function CameraView({
             }
           }
 
-          // Run ObjectDetector at ~7 Hz (every 140ms) with hybrid ImageNet ROI + Front/Back Phone Surface verification & spatial NMS
-          if (objectDetectorRef.current && now - lastObjectRunRef.current >= 140) {
+          // Run ObjectDetector with 3-zone Hand + Face + Desk Study filtering & multi-frame confirmation
+          if (objectDetectorRef.current && now - lastObjectRunRef.current >= adaptiveBudgetRef.current.objectIntervalMs) {
             lastObjectRunRef.current = now;
             try {
               const objRes = objectDetectorRef.current.detectForVideo(v, now);
               const vw = v.videoWidth || 640;
               const vh = v.videoHeight || 480;
+              const handBoxes = latestHandBoxesRef.current;
+              const faceZones = latestFaceZonesRef.current;
+              const deskZones = latestDeskZonesRef.current;
               let roiChecksUsed = 0;
 
               const candidates: LiveDetectedObject[] = (objRes.detections || [])
@@ -2138,15 +2294,24 @@ export function CameraView({
 
                   const rawTopCat = normalizeObjectCategory(det.categories[0]?.categoryName || 'object');
                   const rawTopScore = Number(det.categories[0]?.score || 0);
-                  if (rawTopScore < 0.11) return null;
+                  if (rawTopScore < 0.14 || rawTopCat === 'person') return null;
+
+                  // 3-zone spatial gate: Student Hand | Face Zone | Inferred Desk Study Zone
+                  const zone = classifyObjectInteractionZone(normBox, handBoxes, faceZones, deskZones);
+                  if (!zone) return null;
+
+                  // Filter static room furniture on desk zone & enforce higher raw score threshold for desk clutter suppression
+                  if (zone === 'desk') {
+                    if (DESK_IGNORED_FURNITURE.has(rawTopCat)) return null;
+                    if (rawTopScore < 0.22) return null;
+                  }
 
                   let imageNetCats: { categoryName?: string; score?: number }[] | undefined;
                   if (
                     imageClassifierRef.current &&
-                    rawTopCat !== 'person' &&
                     roiChecksUsed < 4 &&
                     (PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES.has(rawTopCat) ||
-                      rawTopScore < 0.54 ||
+                      rawTopScore < 0.56 ||
                       normBox.width * normBox.height < 0.04)
                   ) {
                     roiChecksUsed += 1;
@@ -2160,24 +2325,51 @@ export function CameraView({
                     }
                   }
 
-                  const phoneSurface =
-                    rawTopCat !== 'person' ? analyzePhoneSurfaceSignals(v, normBox) : undefined;
+                  const phoneSurface = analyzePhoneSurfaceSignals(v, normBox);
+                  const dominatedByFace = isBoxDominatedByFace(normBox, faceZones);
+
+                  // Reject boxes wrapping a student face itself (face is never a calculator/rubik/unknown device)
+                  if (
+                    dominatedByFace &&
+                    !new Set(['glasses', 'headphones', 'wireless earbuds', 'cup', 'bottle']).has(rawTopCat) &&
+                    ((phoneSurface.skinRatio ?? 0) >= 0.30 || rawTopScore < 0.62)
+                  ) {
+                    return null;
+                  }
+
+                  const penPencilAnalysis = analyzePenPencilSignals(v, normBox);
 
                   const resolved = resolveHybridObjectCategory({
                     cocoCategories: det.categories,
                     normBox,
                     imageNetCategories: imageNetCats,
-                    nearHandPinch: isBoxNearHandGrip(normBox, latestHandBoxesRef.current),
+                    nearHandPinch: zone === 'hand' || isBoxNearHandGrip(normBox, handBoxes),
                     phoneSurface,
+                    penPencilAnalysis,
                   });
                   if (!resolved) return null;
 
                   const cat = normalizeObjectCategory(resolved.category);
+                  if (
+                    dominatedByFace &&
+                    ['calculator', 'rubik cube', 'unknown electronic device', 'remote', 'book'].includes(cat)
+                  ) {
+                    return null;
+                  }
+                  if (
+                    ['calculator', 'cell phone', 'unknown electronic device', 'rubik cube'].includes(cat) &&
+                    (phoneSurface.skinRatio ?? 0) >= 0.45 &&
+                    resolved.detectionConfidence < 0.72
+                  ) {
+                    return null;
+                  }
+
                   const isStudy = isStudyAllowedObject(cat);
                   const isPhone = isPhoneObject(cat);
-                  if (isPhone && resolved.score < 0.2) return null;
-                  if (!isStudy && !isPhone && resolved.score < 0.22) return null;
-                  if (isStudy && resolved.score < 0.14) return null;
+                  const isUnknown = cat === 'unknown electronic device';
+                  if (isPhone && resolved.score < 0.22) return null;
+                  if (!isStudy && !isPhone && !isUnknown && resolved.score < 0.24) return null;
+                  if ((isStudy || isUnknown) && resolved.score < (zone === 'desk' ? 0.20 : 0.16)) return null;
 
                   const labelVi =
                     isPhone && resolved.surfaceSide
@@ -2190,18 +2382,28 @@ export function CameraView({
                     category: cat,
                     labelVi: labelVi.slice(0, 64),
                     confidence: conf,
+                    detectionConfidence: resolved.detectionConfidence,
+                    classificationConfidence: resolved.classificationConfidence,
+                    fineGrainedClass: resolved.fineGrainedClass,
+                    classificationStatus: resolved.classificationStatus,
+                    visualEvidence: resolved.visualEvidence,
                     isPhone,
                     surfaceSide: resolved.surfaceSide,
-                    isDistractor: isDistractorObject(cat),
+                    isDistractor: isUnknown ? false : isDistractorObject(cat),
+                    interactionZone: zone,
                     bbox: normBox,
                   } satisfies LiveDetectedObject;
                 })
                 .filter((x): x is LiveDetectedObject => x !== null)
                 .sort((a, b) => b.confidence - a.confidence);
 
-              // Merge live ImageNet / hand / front-back phone detections if not already covered by COCO
+              // Merge live ImageNet / hand / face ROI detections while inside any valid interaction zone
               const activeCached = cachedClassifierStudyRef.current
-                .filter((c) => c.expiresAt > now)
+                .filter(
+                  (c) =>
+                    c.expiresAt > now &&
+                    classifyObjectInteractionZone(c.item.bbox, handBoxes, faceZones, deskZones) !== null
+                )
                 .map((c) => c.item);
               for (const cachedItem of activeCached) {
                 const alreadyIn = candidates.some((c) => c.category === cachedItem.category);
@@ -2225,33 +2427,49 @@ export function CameraView({
                 });
                 if (!overlaps) deduped.push(item);
               }
-              latestObjectsRef.current = deduped.slice(0, 12);
+              latestObjectsRef.current = applyTemporalObjectVoting(
+                temporalTrackerRef.current,
+                deduped.slice(0, 12),
+                now,
+                lang
+              );
             } catch {
               // Skip object frame error
             }
           }
 
-          try {
-            const res = landmarkerRef.current.detectForVideo(v, now);
-            const faces = (res.faceLandmarks || []) as LandmarkPoint[][];
-            const jawOpenScores = faces.map((_, i) => {
-              const cats = res.faceBlendshapes?.[i]?.categories;
-              const jaw = cats?.find((c) => c.categoryName === 'jawOpen');
-              return jaw ? jaw.score : null;
-            });
-            processFrameLandmarks(
-              faces,
-              jawOpenScores,
-              latestObjectsRef.current,
-              v.videoWidth,
-              v.videoHeight,
-              brightness,
-              sharpness,
-              now
-            );
-          } catch {
-            // Skip failed frame
+          let detectedFaceCount = 0;
+          if (landmarkerRef.current) {
+            try {
+              const res = landmarkerRef.current.detectForVideo(v, now);
+              const faces = (res.faceLandmarks || []) as LandmarkPoint[][];
+              detectedFaceCount = faces.length;
+              const jawOpenScores = faces.map((_, i) => {
+                const cats = res.faceBlendshapes?.[i]?.categories;
+                const jaw = cats?.find((c) => c.categoryName === 'jawOpen');
+                return jaw ? jaw.score : null;
+              });
+              processFrameLandmarks(
+                faces,
+                jawOpenScores,
+                latestObjectsRef.current,
+                v.videoWidth,
+                v.videoHeight,
+                brightness,
+                sharpness,
+                now
+              );
+            } catch {
+              // Skip failed frame
+            }
           }
+          updateAdaptiveBudget(
+            adaptiveBudgetRef.current,
+            performance.now() - frameStartMs,
+            155,
+            140,
+            detectedFaceCount
+          );
         }
         rafRef.current = requestAnimationFrame(tick);
       };
@@ -2277,6 +2495,8 @@ export function CameraView({
     lastUiSyncRef.current = 0;
     lastFaceCountUiRef.current = 0;
     lastObjectRunRef.current = 0;
+    latestFaceZonesRef.current = [];
+    smoothFaceOverlayRef.current = createFaceOverlaySmootherState();
     distractorHoldRef.current.clear();
     setYoloReady(true);
     setSeiHistory([]);
@@ -2569,7 +2789,7 @@ export function CameraView({
                   className="min-h-[42px] px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold"
                 >
                   <Play className="w-4 h-4" />
-                  <span>{loadingModel ? tr(lang, 'Đang mở...', 'Starting...') : tr(lang, 'Mở Camera AI', 'Start Camera')}</span>
+                  <span>{loadingModel ? tr(lang, 'Đang mở...', 'Starting...') : tr(lang, 'Bật camera', 'Start Camera')}</span>
                 </GlassButton>
                 <GlassButton
                   variant="indigo"
@@ -2785,7 +3005,11 @@ export function CameraView({
                 />
                 <span>
                   {mode === 'webcam'
-                    ? 'CAM · MEDIAPIPE 478'
+                    ? aiStatusStage === 'warming'
+                      ? tr(lang, 'CAM · Đang kích hoạt AI...', 'CAM · Warming AI...')
+                      : aiStatusStage === 'face_ready'
+                        ? tr(lang, 'CAM · Đang nạp vật thể...', 'CAM · Loading objects...')
+                        : tr(lang, 'CAM · 478 Đa mặt & Vật thể', 'CAM · 478 Multi-Face & Objects')
                     : mode === 'simulation'
                       ? 'SIM · MULTI-FACE'
                       : 'STANDBY'}
@@ -2834,6 +3058,10 @@ export function CameraView({
                         <option value={1}>1</option>
                         <option value={2}>2</option>
                         <option value={3}>3</option>
+                        <option value={4}>4</option>
+                        <option value={5}>5</option>
+                        <option value={6}>6</option>
+                        <option value={8}>8</option>
                       </select>
                     </label>
                     <button
@@ -2879,7 +3107,7 @@ export function CameraView({
                         simProps.headDown ? 'bg-rose-600 text-white' : 'bg-slate-800 text-slate-300'
                       }`}
                     >
-                      {simProps.headDown ? tr(lang, 'Cúi đầu: CÓ', 'Head Down: ON') : tr(lang, '+ Cúi đầu (>10s)', '+ Head Down (>10s)')}
+                      {simProps.headDown ? tr(lang, 'Cúi đầu: CÓ', 'Head Down: ON') : tr(lang, '+ Cúi đầu (>3 phút)', '+ Head Down (>3 min)')}
                     </button>
                     <button
                       type="button"
@@ -3217,230 +3445,13 @@ export function CameraView({
                 </svg>
               </div>
 
-              {/* Live Alert Status & Hold Timers */}
-              <div className="space-y-2">
-                <div className="text-xs font-medium px-3.5 py-2.5 rounded-xl glass-subtle flex items-center gap-2">
-                  <Eye className="w-4 h-4 shrink-0 text-blue-600 dark:text-cyan-400" />
-                  <span>
-                    {primaryMetric?.alertMessage
-                      ? primaryMetric.alertMessage
-                      : mode === 'idle'
-                        ? tr(lang, 'Bấm Mở Camera hoặc Mô phỏng để đo đồng thời nhiều người.', 'Start Camera or Simulation to measure multiple people.')
-                        : liveObjects.some((o) => !o.isDistractor && o.category !== 'person')
-                          ? `${tr(lang, 'An toàn · Đang tập trung với đồ dùng học tập:', 'Safe · Focused with study items:')} ${Array.from(
-                              new Set(
-                                liveObjects
-                                  .filter((o) => !o.isDistractor && o.category !== 'person')
-                                  .map((o) => o.labelVi)
-                              )
-                            ).join(', ')}.`
-                          : tr(lang, 'Trạng thái mắt, miệng và tư thế đang trong ngưỡng tập trung.', 'Eyes, mouth, and posture are within focus range.')}
-                  </span>
-                </div>
-
-                {primaryMetric && primaryMetric.yawnHoldMs > 60 && (
-                  <div className="px-3.5 py-2 rounded-xl glass-subtle space-y-1">
-                    <div className="flex items-center justify-between text-[11px] font-mono">
-                      <span className="font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1">
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        {tr(lang, 'Đang mở miệng / ngáp', 'Mouth wide / Yawn timer')}
-                      </span>
-                      <span>
-                        {(primaryMetric.yawnHoldMs / 1000).toFixed(2)}s / {(YAWN_HOLD_TARGET_MS / 1000).toFixed(1)}s
-                      </span>
-                    </div>
-                    <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                      <div
-                        className="h-full bg-amber-500 transition-all"
-                        style={{ width: `${Math.min(100, (primaryMetric.yawnHoldMs / YAWN_HOLD_TARGET_MS) * 100)}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {primaryMetric && (primaryMetric.headDownHoldMs || 0) >= 400 && (
-                  <div className="px-3.5 py-2 rounded-xl glass-subtle space-y-1">
-                    <div className="flex items-center justify-between text-[11px] font-mono">
-                      <span className="font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        {tr(lang, 'Đang cúi đầu (quá 10s = +1 lần mất TT)', 'Head bowed (>10s = +1 distraction)')}
-                      </span>
-                      <span>
-                        {((primaryMetric.headDownHoldMs || 0) / 1000).toFixed(1)}s / {(HEAD_DOWN_HOLD_TARGET_MS / 1000).toFixed(1)}s
-                      </span>
-                    </div>
-                    <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                      <div
-                        className="h-full bg-rose-500 transition-all"
-                        style={{
-                          width: `${Math.min(100, ((primaryMetric.headDownHoldMs || 0) / HEAD_DOWN_HOLD_TARGET_MS) * 100)}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Biometric Telemetry Grid: EAR, MAR, Gaze, Head Pose, PERCLOS */}
-              <div className="grid grid-cols-2 gap-2.5 text-xs">
-                {[
-                  {
-                    label: tr(lang, 'EAR (Mở mắt T/P)', 'EAR (Eye L/R)'),
-                    value: primaryMetric ? `${primaryMetric.earLeft} / ${primaryMetric.earRight}` : '--',
-                  },
-                  {
-                    label: tr(lang, 'MAR / Ngáp (0.5s)', 'MAR / Yawns'),
-                    value: primaryMetric ? `${primaryMetric.mar} · ${primaryMetric.yawnCount}x` : '--',
-                  },
-                  {
-                    label: tr(lang, 'Chớp mắt · BPM', 'Blinks · BPM'),
-                    value: primaryMetric ? `${primaryMetric.blinkCount} · ${primaryMetric.bpm}/ph` : '--',
-                  },
-                  {
-                    label: tr(lang, 'Góc đầu (Yaw/Pitch)', 'Head (Yaw/Pitch)'),
-                    value: primaryMetric ? `${primaryMetric.yawDeg}° / ${primaryMetric.pitchDeg}°` : '--',
-                  },
-                  {
-                    label: tr(lang, 'Hướng nhìn (H/V)', 'Gaze (H/V)'),
-                    value: primaryMetric ? `${primaryMetric.gazeH} / ${primaryMetric.gazeV}` : '--',
-                  },
-                  {
-                    label: tr(lang, 'Khoảng cách', 'Distance'),
-                    value: primaryMetric ? `${primaryMetric.distanceCm} cm` : '--',
-                  },
-                  {
-                    label: 'PERCLOS',
-                    value: primaryMetric ? `${(primaryMetric.perclos * 100).toFixed(1)}%` : '--',
-                  },
-                  {
-                    label: tr(lang, 'Mất tập trung phiên', 'Session Distractions'),
-                    value: primaryMetric ? `${primaryMetric.sessionDistractions} (${primaryMetric.distractionStreak}/5)` : '--',
-                  },
-                ].map((item) => (
-                  <div key={item.label} className="glass-subtle rounded-xl p-3">
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">{item.label}</div>
-                    <div className="mt-1 text-sm font-bold font-mono tabular-nums">{item.value}</div>
-                  </div>
-                ))}
-              </div>
-
-              {/* YOLO Live In-Frame & Study-vs-Distractor Objects Summary */}
-              <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 space-y-2.5">
-                <div className="flex items-center justify-between text-xs font-semibold text-blue-600 dark:text-cyan-400">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Box className="w-4 h-4" />
-                    <span>{tr(lang, 'Vật thể YOLO (2s vật gây mất TT = +1 lần)', 'YOLO Objects (2s distractor = +1 episode)')}</span>
-                  </span>
-                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                    {liveObjects.length} {tr(lang, 'hiện tại', 'live')} · {(storage.objects || []).length} {tr(lang, 'đã lưu', 'saved')}
-                  </span>
-                </div>
-
-                {liveObjects.length > 0 ? (
-                  <div className="space-y-2">
-                    <div className="divide-y divide-slate-200/60 dark:divide-slate-700/50 rounded-xl glass-subtle px-3 py-1">
-                      {liveObjects.map((obj, oIdx) => {
-                        const sec = ((obj.holdMs || 0) / 1000).toFixed(1);
-                        const pct = Math.round(obj.confidence * 100);
-                        const isNeutralSafe =
-                          !obj.isDistractor &&
-                          (obj.objectRole === 'decor' ||
-                            obj.objectRole === 'household' ||
-                            obj.usageStatus === 'unused_background');
-                        return (
-                          <div
-                            key={`${obj.key}-${oIdx}`}
-                            className="py-1.5 space-y-0.5 text-xs font-mono tabular-nums"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <span
-                                  className={
-                                    !obj.isDistractor
-                                      ? isNeutralSafe
-                                        ? 'text-sky-600 dark:text-sky-400 font-bold'
-                                        : 'text-emerald-600 dark:text-emerald-400 font-bold'
-                                      : obj.triggeredDistraction || obj.isPhone
-                                        ? 'text-rose-600 dark:text-rose-400 font-bold'
-                                        : 'text-amber-600 dark:text-amber-400 font-bold'
-                                  }
-                                >
-                                  {!obj.isDistractor ? (isNeutralSafe ? '🏠' : '✓') : '⚠'}
-                                </span>
-                                <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                                  {obj.labelVi}
-                                </span>
-                                <span className="text-slate-400" aria-hidden="true">·</span>
-                                <span className="text-slate-500 dark:text-slate-400">{pct}%</span>
-                              </div>
-                              <span
-                                className={`shrink-0 text-[11px] font-semibold ${
-                                  !obj.isDistractor
-                                    ? isNeutralSafe
-                                      ? 'text-sky-600 dark:text-sky-400'
-                                      : 'text-emerald-600 dark:text-emerald-400'
-                                    : obj.triggeredDistraction || obj.isPhone
-                                      ? 'text-rose-600 dark:text-rose-400'
-                                      : 'text-amber-600 dark:text-amber-400'
-                                }`}
-                              >
-                                {!obj.isDistractor
-                                  ? obj.objectRole === 'decor'
-                                    ? tr(lang, 'Trang trí · An toàn', 'Decor · Safe')
-                                    : obj.objectRole === 'household'
-                                      ? tr(lang, 'Gia dụng · An toàn', 'Household · Safe')
-                                      : obj.usageStatus === 'unused_background'
-                                        ? tr(lang, 'Nền · Chưa dùng', 'Idle Background')
-                                        : tr(lang, 'Học tập · Tập trung', 'Study · Focused')
-                                  : obj.triggeredDistraction
-                                    ? tr(lang, 'MẤT TẬP TRUNG +1', 'DISTRACTED +1')
-                                    : `${sec}s / 2.0s`}
-                              </span>
-                            </div>
-                            {obj.usageVerdictVi && (
-                              <div className="text-[10.5px] font-sans text-slate-500 dark:text-slate-400 pl-5 truncate flex items-center gap-1.5">
-                                {obj.evaluatedBy === 'gemini_prompt' && (
-                                  <span className="px-1.5 py-0.2 rounded bg-blue-500/15 text-blue-600 dark:text-cyan-300 font-semibold text-[9.5px] shrink-0">
-                                    AI Prompt
-                                  </span>
-                                )}
-                                <span className="truncate">{obj.usageVerdictVi}</span>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {liveObjects
-                      .filter((o) => o.isDistractor && !o.triggeredDistraction && (o.holdMs || 0) > 0)
-                      .map((o) => (
-                        <div key={`prog-${o.key}`} className="px-3 py-1.5 rounded-xl glass-subtle space-y-1">
-                          <div className="flex items-center justify-between text-[11px] font-mono">
-                            <span className="font-semibold text-amber-600 dark:text-amber-400">
-                              {tr(lang, 'Đang giữ vật gây mất tập trung:', 'Distractor timer:')} {o.labelVi}
-                            </span>
-                            <span>{((o.holdMs || 0) / 1000).toFixed(1)}s / 2.0s</span>
-                          </div>
-                          <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                            <div
-                              className="h-full bg-amber-500 transition-all"
-                              style={{
-                                width: `${Math.min(100, ((o.holdMs || 0) / DISTRACTOR_OBJECT_HOLD_TARGET_MS) * 100)}%`,
-                              }}
-                            />
-                          </div>
-                        </div>
-                      ))}
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {mode === 'idle'
-                      ? tr(lang, 'Mở Camera hoặc Mô phỏng — đồ dùng học tập (bút, sách, vở, laptop...) được xem là an toàn & đang tập trung.', 'Start Camera or Simulation — study items (pen, book, laptop...) count as Safe & Focused.')
-                      : tr(lang, 'Chưa phát hiện vật thể nào đang lọt vào khung hình.', 'No objects currently visible in frame.')}
-                  </p>
-                )}
-              </div>
+              <CameraTelemetryPanel
+                lang={lang}
+                mode={mode}
+                primaryMetric={primaryMetric}
+                liveObjects={liveObjects}
+                savedObjectsCount={(storage.objects || []).length}
+              />
 
               {/* Multi-person Live Roster — Strict 1-to-1 Isolated Metrics & Inline Rename */}
               {liveList.length > 0 && (

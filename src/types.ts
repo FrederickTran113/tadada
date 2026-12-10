@@ -23,6 +23,15 @@ export interface DetectedObjectAppearance {
 export type ObjectPrimaryGroup = 'study_tool' | 'decor' | 'distractor';
 export type ObjectEvaluationSource = 'gemini_prompt' | 'local_context';
 export type ObjectRole = 'study' | 'decor' | 'household' | 'ambiguous' | 'distractor';
+export type FineGrainedDeviceClass =
+  | 'SMARTPHONE'
+  | 'HANDHELD_CALCULATOR'
+  | 'UNKNOWN_ELECTRONIC_DEVICE'
+  | 'OTHER_OBJECT';
+export type DeviceClassificationStatus =
+  | 'CONFIRMED'
+  | 'UNCERTAIN'
+  | 'INSUFFICIENT_EVIDENCE';
 export type ObjectUsageStatus =
   | 'active_study'
   | 'passive_study'
@@ -49,6 +58,10 @@ export interface ObjectInteractionContext extends ObjectInteractionSignalsSnapsh
   classContext?: ClassContextId;
   studentName?: string;
   surfaceSide?: 'front' | 'back' | 'unknown';
+  fineGrainedClass?: FineGrainedDeviceClass;
+  classificationStatus?: DeviceClassificationStatus;
+  visualEvidence?: string[];
+  imageCropDataUrl?: string;
 }
 
 export interface ObjectContextEvaluationResult {
@@ -58,6 +71,9 @@ export interface ObjectContextEvaluationResult {
   isInteracting: boolean;
   reasonVi: string;
   evaluatedBy: ObjectEvaluationSource;
+  fineGrainedClass?: FineGrainedDeviceClass;
+  classificationStatus?: DeviceClassificationStatus;
+  visualEvidence?: string[];
 }
 
 export interface DetectedObjectRecord {
@@ -80,9 +96,15 @@ export interface DetectedObjectRecord {
 
 export interface LiveDetectedObject {
   key: string;
+  trackingId?: string;
   category: string;
   labelVi: string;
   confidence: number;
+  detectionConfidence?: number;
+  classificationConfidence?: number;
+  fineGrainedClass?: FineGrainedDeviceClass;
+  classificationStatus?: DeviceClassificationStatus;
+  visualEvidence?: string[];
   isPhone: boolean;
   surfaceSide?: 'front' | 'back' | 'unknown';
   isDistractor: boolean;
@@ -93,6 +115,8 @@ export interface LiveDetectedObject {
   isBeingUsed?: boolean;
   evaluatedBy?: ObjectEvaluationSource;
   interactionSignals?: ObjectInteractionSignalsSnapshot;
+  interactionZone?: 'hand' | 'face' | 'desk';
+  confirmFrames?: number;
   holdMs?: number;
   holdTargetMs?: number;
   triggeredDistraction?: boolean;
@@ -142,6 +166,11 @@ export interface BotDetectedItem {
   labelVi: string;
   groupVi: string;
   confidence: number;
+  detectionConfidence?: number;
+  classificationConfidence?: number;
+  fineGrainedClass?: FineGrainedDeviceClass;
+  classificationStatus?: DeviceClassificationStatus;
+  visualEvidence?: string[];
   isDistractor: boolean;
   primaryGroup?: ObjectPrimaryGroup;
   objectRole?: ObjectRole;
@@ -376,6 +405,7 @@ export interface LiveFaceMetrics {
   distractionStreak: number;
   sessionDistractions: number;
   headDownHoldMs?: number;
+  lookAwayHoldMs?: number;
   closedHoldMs?: number;
   isSleeping?: boolean;
   isPinned?: boolean;

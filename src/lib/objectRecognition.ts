@@ -1,10 +1,9 @@
-import {
-  FilesetResolver,
-  HandLandmarker,
-  ImageClassifier,
-  ObjectDetector,
-} from '@mediapipe/tasks-vision';
 import type { BotDetectedItem } from '../types';
+import {
+  getImageClassifierSafe,
+  getImageHandLandmarkerSafe,
+  getImageObjectDetector,
+} from './aiModelRegistry';
 import { evaluateObjectContextWithBot } from './backgroundBot';
 import {
   PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES,
@@ -19,248 +18,20 @@ import {
   translateObjectLabelVi,
 } from './objectLabels';
 import { analyzePhoneSurfaceSignals } from './phoneSurfaceAnalyzer';
-
-let imageDetectorPromise: Promise<ObjectDetector> | null = null;
-let imageClassifierPromise: Promise<ImageClassifier | null> | null = null;
-let imageHandLandmarkerPromise: Promise<HandLandmarker | null> | null = null;
-
-async function getImageObjectDetector(): Promise<ObjectDetector> {
-  if (imageDetectorPromise) return imageDetectorPromise;
-
-  imageDetectorPromise = (async () => {
-    const fileset = await FilesetResolver.forVisionTasks('/wasm');
-    const modelCandidates = [
-      'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/float16/latest/efficientdet_lite2.tflite',
-      'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite',
-    ];
-
-    for (const modelAssetPath of modelCandidates) {
-      for (const delegate of ['GPU', 'CPU'] as const) {
-        try {
-          return await ObjectDetector.createFromOptions(fileset, {
-            baseOptions: { modelAssetPath, delegate },
-            runningMode: 'IMAGE',
-            scoreThreshold: 0.11,
-            maxResults: 30,
-          });
-        } catch {
-          // Try next delegate or lighter model
-        }
-      }
-    }
-    throw new Error('Không thể nạp mô hình nhận diện đồ vật.');
-  })();
-
-  try {
-    return await imageDetectorPromise;
-  } catch (err) {
-    imageDetectorPromise = null;
-    throw err;
-  }
-}
-
-async function getImageClassifierSafe(): Promise<ImageClassifier | null> {
-  if (imageClassifierPromise) return imageClassifierPromise;
-
-  imageClassifierPromise = (async () => {
-    try {
-      const fileset = await FilesetResolver.forVisionTasks('/wasm');
-      const urls = [
-        'https://storage.googleapis.com/mediapipe-models/image_classifier/efficientnet_lite2/float32/1/efficientnet_lite2.tflite',
-        'https://storage.googleapis.com/mediapipe-models/image_classifier/efficientnet_lite0/float32/1/efficientnet_lite0.tflite',
-      ];
-      for (const modelAssetPath of urls) {
-        for (const delegate of ['GPU', 'CPU'] as const) {
-          try {
-            return await ImageClassifier.createFromOptions(fileset, {
-              baseOptions: { modelAssetPath, delegate },
-              runningMode: 'IMAGE',
-              maxResults: 6,
-            });
-          } catch {
-            // Try next fallback
-          }
-        }
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  })();
-
-  return imageClassifierPromise;
-}
-
-async function getHandLandmarkerSafe(): Promise<HandLandmarker | null> {
-  if (imageHandLandmarkerPromise) return imageHandLandmarkerPromise;
-
-  imageHandLandmarkerPromise = (async () => {
-    try {
-      const fileset = await FilesetResolver.forVisionTasks('/wasm');
-      for (const delegate of ['GPU', 'CPU'] as const) {
-        try {
-          return await HandLandmarker.createFromOptions(fileset, {
-            baseOptions: {
-              modelAssetPath:
-                'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-              delegate,
-            },
-            runningMode: 'IMAGE',
-            numHands: 2,
-            minHandDetectionConfidence: 0.32,
-            minHandPresenceConfidence: 0.32,
-          });
-        } catch {
-          // Try CPU fallback
-        }
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  })();
-
-  return imageHandLandmarkerPromise;
-}
-
-function boxIoU(
-  a: { x: number; y: number; width: number; height: number },
-  b: { x: number; y: number; width: number; height: number }
-): number {
-  const x1 = Math.max(a.x, b.x);
-  const y1 = Math.max(a.y, b.y);
-  const x2 = Math.min(a.x + a.width, b.x + b.width);
-  const y2 = Math.min(a.y + a.height, b.y + b.height);
-  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
-  if (inter <= 0) return 0;
-  const areaA = a.width * a.height;
-  const areaB = b.width * b.height;
-  return inter / Math.max(1e-5, areaA + areaB - inter);
-}
-
-function toPaddedRoi(box: { x: number; y: number; width: number; height: number }, pad = 0.05) {
-  const minSpan = 0.12;
-  const cx = box.x + box.width / 2;
-  const cy = box.y + box.height / 2;
-  const halfW = Math.max(minSpan / 2, box.width / 2 + pad);
-  const halfH = Math.max(minSpan / 2, box.height / 2 + pad);
-  const left = Math.max(0, Math.min(0.88, cx - halfW));
-  const top = Math.max(0, Math.min(0.88, cy - halfH));
-  const right = Math.min(1, Math.max(left + 0.08, cx + halfW));
-  const bottom = Math.min(1, Math.max(top + 0.08, cy + halfH));
-  return { left, top, right, bottom };
-}
-
-interface HandGripInfo {
-  box: { x: number; y: number; width: number; height: number };
-  pinchPoints: { x: number; y: number }[];
-  wristPoint?: { x: number; y: number };
-  pinchBox: { x: number; y: number; width: number; height: number };
-  wristBox?: { x: number; y: number; width: number; height: number };
-}
-
-function computeHandGripBoxes(landmarksList: { x: number; y: number }[][]): HandGripInfo[] {
-  return landmarksList
-    .filter((pts) => pts.length >= 21)
-    .map((pts) => {
-      let minX = 1;
-      let minY = 1;
-      let maxX = 0;
-      let maxY = 0;
-      for (const p of pts) {
-        if (p.x < minX) minX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y > maxY) maxY = p.y;
-      }
-      const w = Math.max(0.07, maxX - minX);
-      const h = Math.max(0.07, maxY - minY);
-      const padX = w * 0.42;
-      const padY = h * 0.42;
-      const x = Math.max(0, minX - padX);
-      const y = Math.max(0, minY - padY);
-
-      const thumb = pts[4];
-      const indexTip = pts[8];
-      const px = (thumb.x + indexTip.x) / 2;
-      const py = (thumb.y + indexTip.y) / 2;
-      const pinchSpan = Math.max(0.11, Math.hypot(thumb.x - indexTip.x, thumb.y - indexTip.y) * 2.2);
-      const pLeft = Math.max(0, px - pinchSpan / 2);
-      const pTop = Math.max(0, py - pinchSpan / 2);
-
-      const wrist = pts[0];
-      const wristSpan = 0.12;
-      const wristBox = wrist
-        ? {
-            x: Math.max(0, wrist.x - wristSpan / 2),
-            y: Math.max(0, wrist.y - wristSpan / 2),
-            width: Math.min(1 - Math.max(0, wrist.x - wristSpan / 2), wristSpan),
-            height: Math.min(1 - Math.max(0, wrist.y - wristSpan / 2), wristSpan),
-          }
-        : undefined;
-
-      return {
-        box: {
-          x,
-          y,
-          width: Math.min(1 - x, w + padX * 2),
-          height: Math.min(1 - y, h + padY * 2),
-        },
-        pinchPoints: [pts[4], pts[8], pts[12]].filter(Boolean),
-        wristPoint: wrist,
-        pinchBox: {
-          x: pLeft,
-          y: pTop,
-          width: Math.min(1 - pLeft, pinchSpan),
-          height: Math.min(1 - pTop, pinchSpan),
-        },
-        wristBox,
-      };
-    });
-}
-
-function isBoxNearHandPinch(
-  box: { x: number; y: number; width: number; height: number },
-  handBoxes: HandGripInfo[]
-): boolean {
-  for (const h of handBoxes) {
-    if (boxIoU(box, h.box) > 0.08) return true;
-    for (const pt of h.pinchPoints) {
-      if (
-        pt.x >= box.x - 0.07 &&
-        pt.x <= box.x + box.width + 0.07 &&
-        pt.y >= box.y - 0.07 &&
-        pt.y <= box.y + box.height + 0.07
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function isBoxNearWrist(
-  box: { x: number; y: number; width: number; height: number },
-  handBoxes: HandGripInfo[]
-): boolean {
-  for (const h of handBoxes) {
-    if (!h.wristPoint) continue;
-    if (
-      h.wristPoint.x >= box.x - 0.07 &&
-      h.wristPoint.x <= box.x + box.width + 0.07 &&
-      h.wristPoint.y >= box.y - 0.07 &&
-      h.wristPoint.y <= box.y + box.height + 0.07
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+import { analyzePenPencilSignals } from './penPencilAnalyzer';
+import {
+  boxIoU,
+  computeHandGripRegions,
+  isBoxNearHandGrip,
+  isBoxNearWrist,
+  toSafeRoi,
+} from './roiHelpers';
 
 export async function recognizeObjectsInImageFile(
   file: File,
   lang: 'vi' | 'en' = 'vi'
-): Promise<{ previewUrl: string; items: BotDetectedItem[] }> {
+): Promise<{ previewUrl: string; items: BotDetectedItem[]; inferenceMs: number }> {
+  const tStart = performance.now();
   if (!file.type.startsWith('image/')) {
     throw new Error(
       lang === 'en' ? 'Please choose a valid image file.' : 'Vui lòng chọn tệp ảnh hợp lệ (PNG, JPG, WebP).'
@@ -296,11 +67,11 @@ export async function recognizeObjectsInImageFile(
   const [detector, classifier, handLandmarker] = await Promise.all([
     getImageObjectDetector(),
     getImageClassifierSafe(),
-    getHandLandmarkerSafe(),
+    getImageHandLandmarkerSafe(),
   ]);
 
   const handRes = handLandmarker ? handLandmarker.detect(canvas) : null;
-  const handBoxes = computeHandGripBoxes(handRes?.landmarks || []);
+  const handBoxes = computeHandGripRegions(handRes?.landmarks || []);
 
   // Primary full-frame COCO detections + Zoomed lower/center desk tile pass to catch tiny items (USB, eraser, sharpener, earbuds, fidget, candy)
   const res = detector.detect(canvas);
@@ -382,7 +153,7 @@ export async function recognizeObjectsInImageFile(
     const topScore = Number(det.categories[0]?.score || 0);
     if (topScore < 0.11) continue;
 
-    const nearHand = isBoxNearHandPinch(normBox, handBoxes);
+    const nearHand = isBoxNearHandGrip(normBox, handBoxes);
     const nearWrist = isBoxNearWrist(normBox, handBoxes);
     const nearHead = personHeadBoxes.some((hb) => boxIoU(normBox, hb) > 0.08);
 
@@ -396,7 +167,7 @@ export async function recognizeObjectsInImageFile(
     ) {
       try {
         const clsRes = classifier.classify(canvas, {
-          regionOfInterest: toPaddedRoi(normBox, 0.04),
+          regionOfInterest: toSafeRoi(normBox, 0.04),
         });
         imageNetCats = clsRes.classifications?.[0]?.categories;
       } catch {
@@ -405,6 +176,7 @@ export async function recognizeObjectsInImageFile(
     }
 
     const phoneSurface = topCat !== 'person' ? analyzePhoneSurfaceSignals(canvas, normBox) : undefined;
+    const penPencilAnalysis = topCat !== 'person' ? analyzePenPencilSignals(canvas, normBox) : undefined;
 
     const resolved = resolveHybridObjectCategory({
       cocoCategories: det.categories,
@@ -412,15 +184,17 @@ export async function recognizeObjectsInImageFile(
       imageNetCategories: imageNetCats,
       nearHandPinch: nearHand,
       phoneSurface,
+      penPencilAnalysis,
     });
     if (!resolved) continue;
 
     const category = normalizeObjectCategory(resolved.category);
     const isStudy = isStudyAllowedObject(category);
     const isPhone = category === 'cell phone';
+    const isUnknown = category === 'unknown electronic device';
     if (isPhone && resolved.score < 0.2) continue;
-    if (!isStudy && !isPhone && resolved.score < 0.2) continue;
-    if (isStudy && resolved.score < 0.13) continue;
+    if (!isStudy && !isPhone && !isUnknown && resolved.score < 0.2) continue;
+    if ((isStudy || isUnknown) && resolved.score < 0.13) continue;
 
     const labelVi =
       category === 'cell phone' && resolved.surfaceSide
@@ -432,6 +206,11 @@ export async function recognizeObjectsInImageFile(
       labelVi: labelVi.slice(0, 64),
       groupVi: '',
       confidence: Number(resolved.score.toFixed(3)),
+      detectionConfidence: resolved.detectionConfidence,
+      classificationConfidence: resolved.classificationConfidence,
+      fineGrainedClass: resolved.fineGrainedClass,
+      classificationStatus: resolved.classificationStatus,
+      visualEvidence: resolved.visualEvidence,
       isDistractor: false,
       surfaceSide: resolved.surfaceSide,
       bbox: normBox,
@@ -441,7 +220,7 @@ export async function recognizeObjectsInImageFile(
     });
   }
 
-  // Stage 2: Fingertip Pinch + Wrist + Hand ROI scans (catches small stationery, USBs, earbuds, smartwatches, fidgets, rear/front phones)
+  // Stage 2: Fingertip Pinch + Wrist + Hand ROI scans (catches small stationery, calculators, USBs, earbuds, smartwatches, rear/front phones)
   if (handBoxes.length > 0 && classifier) {
     for (const h of handBoxes) {
       const scanBoxes: { box: { x: number; y: number; width: number; height: number }; isWristProbe?: boolean }[] = [
@@ -456,15 +235,79 @@ export async function recognizeObjectsInImageFile(
         try {
           const surface = analyzePhoneSurfaceSignals(canvas, sb.box);
           const cats =
-            classifier.classify(canvas, { regionOfInterest: toPaddedRoi(sb.box, 0.03) })
+            classifier.classify(canvas, { regionOfInterest: toSafeRoi(sb.box, 0.03) })
               .classifications?.[0]?.categories || [];
 
           const studyHit = extractStudyItemFromImageNet(cats, 0.10);
           const isHardStationery = studyHit && STUDY_TOOL_CATEGORIES.has(studyHit.category);
+          const maxPhoneSurface = Math.max(surface.backScore, surface.frontScore);
+
+          // Rubik's Cube (Đồ chơi) in hand ROI
+          if (
+            !sb.isWristProbe &&
+            surface.rubikScore >= 0.62 &&
+            surface.rubikScore >= Math.max(surface.calculatorScore, maxPhoneSurface)
+          ) {
+            const alreadyRubik = rawItems.some(
+              (r) => r.category === 'rubik cube' && r.bbox && boxIoU(r.bbox, sb.box) > 0.18
+            );
+            if (!alreadyRubik) {
+              rawItems.push({
+                category: 'rubik cube',
+                labelVi: translateObjectLabelVi('rubik cube'),
+                groupVi: '',
+                confidence: Number(Math.min(0.95, 0.54 + surface.rubikScore * 0.4).toFixed(3)),
+                detectionConfidence: Number(surface.rubikScore.toFixed(3)),
+                classificationConfidence: Number(Math.min(0.95, 0.55 + surface.rubikScore * 0.4).toFixed(3)),
+                fineGrainedClass: 'OTHER_OBJECT',
+                classificationStatus: 'CONFIRMED',
+                visualEvidence: surface.visualEvidence.slice(0, 6),
+                isDistractor: true,
+                bbox: sb.box,
+                nearHand: true,
+                nearWrist: false,
+                nearHead: personHeadBoxes.some((hb) => boxIoU(sb.box, hb) > 0.08),
+              });
+              break;
+            }
+          }
+
+          // Calculator surface evidence takes precedence over smartphone surface heuristics
+          if (
+            !sb.isWristProbe &&
+            !isHardStationery &&
+            surface.calculatorScore >= 0.44 &&
+            surface.calculatorScore >= maxPhoneSurface - 0.04
+          ) {
+            const alreadyCalc = rawItems.some(
+              (r) => r.category === 'calculator' && r.bbox && boxIoU(r.bbox, sb.box) > 0.18
+            );
+            if (!alreadyCalc) {
+              rawItems.push({
+                category: 'calculator',
+                labelVi: translateObjectLabelVi('calculator'),
+                groupVi: '',
+                confidence: Number(Math.min(0.94, 0.56 + surface.calculatorScore * 0.36).toFixed(3)),
+                detectionConfidence: Number(surface.calculatorScore.toFixed(3)),
+                classificationConfidence: Number(Math.min(0.95, 0.55 + surface.calculatorScore * 0.4).toFixed(3)),
+                fineGrainedClass: 'HANDHELD_CALCULATOR',
+                classificationStatus: 'CONFIRMED',
+                visualEvidence: surface.visualEvidence.slice(0, 6),
+                isDistractor: false,
+                bbox: sb.box,
+                nearHand: true,
+                nearWrist: false,
+                nearHead: personHeadBoxes.some((hb) => boxIoU(sb.box, hb) > 0.08),
+              });
+              break;
+            }
+          }
 
           if (
             !sb.isWristProbe &&
             !isHardStationery &&
+            surface.calculatorScore < 0.42 &&
+            maxPhoneSurface >= surface.calculatorScore + 0.08 &&
             ((surface.backScore >= 0.5 && surface.backScore >= surface.frontScore) || surface.frontScore >= 0.52)
           ) {
             const side = surface.backScore >= surface.frontScore ? 'back' : 'front';
@@ -476,9 +319,12 @@ export async function recognizeObjectsInImageFile(
                 category: 'cell phone',
                 labelVi: formatPhoneLabelWithSide(side, lang),
                 groupVi: '',
-                confidence: Number(
-                  Math.min(0.94, 0.58 + Math.max(surface.backScore, surface.frontScore) * 0.34).toFixed(3)
-                ),
+                confidence: Number(Math.min(0.94, 0.58 + maxPhoneSurface * 0.34).toFixed(3)),
+                detectionConfidence: Number(maxPhoneSurface.toFixed(3)),
+                classificationConfidence: Number(Math.min(0.95, 0.56 + maxPhoneSurface * 0.38).toFixed(3)),
+                fineGrainedClass: 'SMARTPHONE',
+                classificationStatus: 'CONFIRMED',
+                visualEvidence: surface.visualEvidence.slice(0, 6),
                 isDistractor: true,
                 surfaceSide: side,
                 bbox: sb.box,
@@ -495,16 +341,34 @@ export async function recognizeObjectsInImageFile(
             if (sb.isWristProbe && !['smartwatch', 'watch'].includes(uni.category)) {
               continue;
             }
+            const overrideToCalc =
+              uni.category === 'cell phone' &&
+              surface.calculatorScore >= 0.46 &&
+              surface.calculatorScore >= maxPhoneSurface;
+            const finalCat = overrideToCalc ? 'calculator' : uni.category;
             const alreadyCovers = rawItems.some(
-              (r) => r.category === uni.category && r.bbox && boxIoU(r.bbox, sb.box) > 0.2
+              (r) => r.category === finalCat && r.bbox && boxIoU(r.bbox, sb.box) > 0.2
             );
             if (!alreadyCovers) {
               rawItems.push({
-                category: uni.category,
-                labelVi: (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
+                category: finalCat,
+                labelVi: overrideToCalc
+                  ? translateObjectLabelVi('calculator')
+                  : (uni.labelVi || translateObjectLabelVi(finalCat)).slice(0, 64),
                 groupVi: '',
                 confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
-                isDistractor: !uni.isStudy,
+                detectionConfidence: Number(uni.score.toFixed(3)),
+                classificationConfidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
+                fineGrainedClass:
+                  finalCat === 'calculator'
+                    ? 'HANDHELD_CALCULATOR'
+                    : finalCat === 'cell phone'
+                      ? 'SMARTPHONE'
+                      : 'OTHER_OBJECT',
+                classificationStatus: 'CONFIRMED',
+                visualEvidence: surface.visualEvidence.slice(0, 6),
+                isDistractor: overrideToCalc ? false : !uni.isStudy,
+                surfaceSide: finalCat === 'cell phone' ? surface.surfaceSide : undefined,
                 bbox: sb.box,
                 nearHand: !sb.isWristProbe,
                 nearWrist: Boolean(sb.isWristProbe),
@@ -519,7 +383,7 @@ export async function recognizeObjectsInImageFile(
     }
   }
 
-  // Stage 3: Full-frame + Quadrants + Upper Decor Wall scan (detects potted plants, paintings, lamps, desk items if COCO missed)
+  // Stage 3: Full-frame + Quadrants + Upper Decor Wall scan (detects potted plants, paintings, lamps, calculators, desk items if COCO missed)
   const nonPersonItems = rawItems.filter((r) => r.category !== 'person');
   if (classifier && nonPersonItems.length === 0) {
     const probeRois: {
@@ -550,13 +414,72 @@ export async function recognizeObjectsInImageFile(
         const surface = analyzePhoneSurfaceSignals(canvas, probe.bbox);
         const studyHit = extractStudyItemFromImageNet(cats, 0.10);
         const isHardStationery = studyHit && STUDY_TOOL_CATEGORIES.has(studyHit.category);
+        const maxPhoneSurface = Math.max(surface.backScore, surface.frontScore);
 
-        if (!isHardStationery && surface.isPhoneAspect && surface.backScore >= 0.58) {
+        if (
+          surface.rubikScore >= 0.64 &&
+          surface.rubikScore >= Math.max(surface.calculatorScore, maxPhoneSurface)
+        ) {
+          rawItems.push({
+            category: 'rubik cube',
+            labelVi: translateObjectLabelVi('rubik cube'),
+            groupVi: '',
+            confidence: Number(Math.min(0.94, 0.54 + surface.rubikScore * 0.4).toFixed(3)),
+            detectionConfidence: Number(surface.rubikScore.toFixed(3)),
+            classificationConfidence: Number(Math.min(0.94, 0.55 + surface.rubikScore * 0.4).toFixed(3)),
+            fineGrainedClass: 'OTHER_OBJECT',
+            classificationStatus: 'CONFIRMED',
+            visualEvidence: surface.visualEvidence.slice(0, 6),
+            isDistractor: true,
+            bbox: probe.bbox,
+            nearHand: false,
+            nearWrist: false,
+            nearHead: false,
+          });
+          break;
+        }
+
+        if (
+          !isHardStationery &&
+          surface.calculatorScore >= 0.45 &&
+          surface.calculatorScore >= maxPhoneSurface
+        ) {
+          rawItems.push({
+            category: 'calculator',
+            labelVi: translateObjectLabelVi('calculator'),
+            groupVi: '',
+            confidence: Number(Math.min(0.93, 0.55 + surface.calculatorScore * 0.36).toFixed(3)),
+            detectionConfidence: Number(surface.calculatorScore.toFixed(3)),
+            classificationConfidence: Number(Math.min(0.94, 0.55 + surface.calculatorScore * 0.38).toFixed(3)),
+            fineGrainedClass: 'HANDHELD_CALCULATOR',
+            classificationStatus: 'CONFIRMED',
+            visualEvidence: surface.visualEvidence.slice(0, 6),
+            isDistractor: false,
+            bbox: probe.bbox,
+            nearHand: false,
+            nearWrist: false,
+            nearHead: false,
+          });
+          break;
+        }
+
+        if (
+          !isHardStationery &&
+          surface.calculatorScore < 0.42 &&
+          surface.isPhoneAspect &&
+          surface.backScore >= 0.58 &&
+          surface.backScore >= surface.calculatorScore + 0.08
+        ) {
           rawItems.push({
             category: 'cell phone',
             labelVi: formatPhoneLabelWithSide('back', lang),
             groupVi: '',
             confidence: Number(Math.min(0.92, 0.55 + surface.backScore * 0.34).toFixed(3)),
+            detectionConfidence: Number(surface.backScore.toFixed(3)),
+            classificationConfidence: Number(Math.min(0.94, 0.55 + surface.backScore * 0.36).toFixed(3)),
+            fineGrainedClass: 'SMARTPHONE',
+            classificationStatus: 'CONFIRMED',
+            visualEvidence: surface.visualEvidence.slice(0, 6),
             isDistractor: true,
             surfaceSide: 'back',
             bbox: probe.bbox,
@@ -569,13 +492,30 @@ export async function recognizeObjectsInImageFile(
 
         const uni = extractUniversalImageNetObject(cats, 0.11, 0.20, probe.bbox);
         if (uni && uni.category !== 'person') {
+          const overrideToCalc =
+            uni.category === 'cell phone' &&
+            surface.calculatorScore >= 0.46 &&
+            surface.calculatorScore >= maxPhoneSurface;
+          const finalCat = overrideToCalc ? 'calculator' : uni.category;
           rawItems.push({
-            category: uni.category,
-            labelVi: (uni.labelVi || translateObjectLabelVi(uni.category)).slice(0, 64),
+            category: finalCat,
+            labelVi: overrideToCalc
+              ? translateObjectLabelVi('calculator')
+              : (uni.labelVi || translateObjectLabelVi(finalCat)).slice(0, 64),
             groupVi: '',
             confidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
-            isDistractor: !uni.isStudy,
-            surfaceSide: uni.category === 'cell phone' ? surface.surfaceSide : undefined,
+            detectionConfidence: Number(uni.score.toFixed(3)),
+            classificationConfidence: Number(Math.min(0.95, uni.score * 1.4 + 0.36).toFixed(3)),
+            fineGrainedClass:
+              finalCat === 'calculator'
+                ? 'HANDHELD_CALCULATOR'
+                : finalCat === 'cell phone'
+                  ? 'SMARTPHONE'
+                  : 'OTHER_OBJECT',
+            classificationStatus: 'CONFIRMED',
+            visualEvidence: surface.visualEvidence.slice(0, 6),
+            isDistractor: overrideToCalc ? false : !uni.isStudy,
+            surfaceSide: finalCat === 'cell phone' ? surface.surfaceSide : undefined,
             bbox: probe.bbox,
             nearHand: false,
             nearWrist: false,
@@ -621,6 +561,9 @@ export async function recognizeObjectsInImageFile(
       gazeDirectedAtObject: item.nearHead || item.nearHand,
       hasStudyToolsNearby: hasStudyToolsInScene,
       studentHeadDownOrFocused: hasStudyToolsInScene && !item.nearHead,
+      fineGrainedClass: item.fineGrainedClass,
+      classificationStatus: item.classificationStatus,
+      visualEvidence: item.visualEvidence,
       lang,
     });
 
@@ -629,6 +572,11 @@ export async function recognizeObjectsInImageFile(
       labelVi: item.labelVi,
       groupVi: evaluation.groupVi,
       confidence: item.confidence,
+      detectionConfidence: item.detectionConfidence,
+      classificationConfidence: item.classificationConfidence,
+      fineGrainedClass: item.fineGrainedClass,
+      classificationStatus: item.classificationStatus,
+      visualEvidence: item.visualEvidence,
       isDistractor: evaluation.isDistractor,
       primaryGroup: evaluation.primaryGroup,
       objectRole: evaluation.objectRole,
@@ -644,5 +592,6 @@ export async function recognizeObjectsInImageFile(
   return {
     previewUrl,
     items: evaluatedItems,
+    inferenceMs: Math.max(1, Math.round(performance.now() - tStart)),
   };
 }

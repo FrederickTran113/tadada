@@ -1,4 +1,4 @@
-import { type Dispatch, type SetStateAction, useRef, useState } from 'react';
+import { type Dispatch, type SetStateAction, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -6,539 +6,37 @@ import {
   Calendar,
   Clock,
   Database,
-  Download,
-  Edit3,
   Eye,
   ImagePlus,
-  Plus,
   RefreshCw,
-  Search,
   Send,
-  ShieldCheck,
-  ShieldOff,
   Trash2,
   TrendingDown,
   TrendingUp,
   Upload,
-  User,
   X,
 } from 'lucide-react';
 import type {
   AiTimelinePoint,
   BotChatMessage,
-  Gender,
+  FineGrainedDeviceClass,
+  LiveDetectedObject,
   StorageSnapshot,
-  StudentProfile,
 } from '../types';
 import { tr } from '../lib/i18n';
-import { formatRecognizedObjectsReply, processBackgroundBotCommand } from '../lib/backgroundBot';
+import {
+  callServerBotChat,
+  formatRecognizedObjectsReply,
+  processBackgroundBotCommand,
+} from '../lib/backgroundBot';
 import { getPrimaryGroupLabelVi } from '../lib/objectLabels';
 import { recognizeObjectsInImageFile } from '../lib/objectRecognition';
-import {
-  createNewStudent,
-  downloadFile,
-  studentsToCsv,
-} from '../lib/storageClient';
 import { GlassButton, GlassCard } from './GlassTouch';
-import { EmptyState, KpiCard, ModalShell, SectionHeader } from './DashboardPrimitives';
+import { EmptyState, KpiCard, SectionHeader } from './DashboardPrimitives';
 
-interface StudentsViewProps {
-  storage: StorageSnapshot;
-  canDelete?: boolean;
-  onAddStudentObj: (s: StudentProfile) => Promise<void>;
-  onUpdateStudent: (s: StudentProfile) => Promise<void>;
-  onDeleteStudent: (id: string) => Promise<void>;
-  onImportStudentsCsv: (rows: StudentProfile[]) => Promise<void>;
-}
+export { StudentsView } from './students/StudentsView';
 
-export function StudentsView({
-  storage,
-  canDelete = true,
-  onAddStudentObj,
-  onUpdateStudent,
-  onDeleteStudent,
-  onImportStudentsCsv,
-}: StudentsViewProps) {
-  const lang = storage.settings.lang;
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'learning' | 'consented'>('all');
-  const [inspectId, setInspectId] = useState<string | null>(null);
-  const [editing, setEditing] = useState<StudentProfile | null>(null);
-  const [isNew, setIsNew] = useState(false);
-  const [formError, setFormError] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const csvInputRef = useRef<HTMLInputElement | null>(null);
 
-  const filtered = storage.students.filter((s) => {
-    const matchText =
-      s.name.toLowerCase().includes(search.toLowerCase()) ||
-      s.id.toLowerCase().includes(search.toLowerCase()) ||
-      s.className.toLowerCase().includes(search.toLowerCase());
-    if (!matchText) return false;
-    if (statusFilter === 'ready') return s.habitBaseline.ready;
-    if (statusFilter === 'learning') return !s.habitBaseline.ready;
-    if (statusFilter === 'consented') return s.consent.granted;
-    return true;
-  });
-
-  const inspectedStudent =
-    (inspectId ? storage.students.find((s) => s.id === inspectId) : null) || null;
-  const inspectedSessions = inspectedStudent
-    ? storage.sessions
-        .filter((ses) => ses.studentId === inspectedStudent.id)
-        .slice()
-        .sort((a, b) => new Date(b.endedAt).getTime() - new Date(a.endedAt).getTime())
-    : [];
-
-  const openNew = () => {
-    setIsNew(true);
-    setFormError('');
-    setEditing(createNewStudent('', { className: storage.settings.className }));
-  };
-
-  const openEdit = (s: StudentProfile) => {
-    setIsNew(false);
-    setFormError('');
-    setEditing({ ...s, consent: { ...s.consent } });
-  };
-
-  const handleSave = async () => {
-    if (!editing) return;
-    if (!editing.id.trim() || !editing.name.trim()) {
-      setFormError(
-        tr(lang, 'Cần nhập đầy đủ mã và họ tên.', 'Both ID and full name are required.')
-      );
-      return;
-    }
-    if (isNew) {
-      await onAddStudentObj(editing);
-    } else {
-      await onUpdateStudent(editing);
-    }
-    setEditing(null);
-  };
-
-  const toggleConsent = async (s: StudentProfile) => {
-    const nextGranted = !s.consent.granted;
-    await onUpdateStudent({
-      ...s,
-      faceSignatures: nextGranted ? s.faceSignatures : [],
-      consent: {
-        granted: nextGranted,
-        note: nextGranted
-          ? tr(lang, 'Đã xác nhận đồng ý lưu nhận diện mặt', 'Face recognition consent granted')
-          : tr(lang, 'Đã rút đồng ý — xóa vector mặt', 'Consent withdrawn — face vectors deleted'),
-        updatedAt: new Date().toISOString(),
-      },
-    });
-  };
-
-  const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const text = await file.text();
-    const lines = text
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const parsed: StudentProfile[] = [];
-    for (const line of lines.slice(1)) {
-      const cols = line.split(',').map((c) => c.replace(/^"|"$/g, '').trim());
-      if (cols[0] && cols[1]) {
-        parsed.push(
-          createNewStudent(cols[1], {
-            id: cols[0],
-            birthYear: Number(cols[2]) || 2014,
-            gender: (cols[3] as Gender) || 'Khác',
-            className: storage.settings.className,
-          })
-        );
-      }
-    }
-    if (parsed.length) await onImportStudentsCsv(parsed);
-  };
-
-  return (
-    <div className="space-y-6">
-      <SectionHeader
-        eyebrow={`${storage.students.length} ${tr(lang, 'hồ sơ', 'profiles')} · ${storage.settings.className}`}
-        icon={User}
-        title={tr(lang, 'Quản lý Hồ sơ & Thói quen cá nhân', 'Student Roster & Habit Profiles')}
-        subtitle={tr(
-          lang,
-          'Khởi đầu trống (0 người). Tự thêm tên từng người, quản lý CSV, bấm vào từng hồ sơ để xem Habit Baseline và lịch sử phiên đo.',
-          'Starts empty (0 people). Add profiles manually, manage CSV, and inspect Habit Baselines and session histories.'
-        )}
-        actions={
-          <>
-            <GlassButton
-              variant="primary"
-              onClick={openNew}
-              className="min-h-[42px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{tr(lang, 'Thêm người mới', 'Add Person')}</span>
-            </GlassButton>
-            <GlassButton
-              onClick={() => csvInputRef.current?.click()}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium"
-            >
-              <Upload className="w-4 h-4" />
-              <span>{tr(lang, 'Nhập CSV', 'Import CSV')}</span>
-            </GlassButton>
-            <input ref={csvInputRef} type="file" accept=".csv,text/csv" onChange={handleCsvUpload} className="hidden" />
-            <GlassButton
-              onClick={() => downloadFile('danh_sach_storage.csv', studentsToCsv(storage.students), 'text/csv;charset=utf-8')}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium"
-            >
-              <Download className="w-4 h-4" />
-              <span>{tr(lang, 'Xuất CSV', 'Export CSV')}</span>
-            </GlassButton>
-          </>
-        }
-      />
-
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <GlassCard interactive={false} className={`${inspectedStudent ? 'xl:col-span-7' : 'xl:col-span-12'} rounded-3xl p-5 sm:p-6 space-y-4`}>
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={tr(lang, 'Tìm theo tên, mã hoặc nhóm...', 'Search by name, ID, or group...')}
-                className="glass-input w-full rounded-xl pl-9 pr-3 py-2 text-sm min-h-[42px]"
-              />
-            </div>
-
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { id: 'all', label: tr(lang, 'Tất cả', 'All') },
-                  { id: 'ready', label: tr(lang, 'Đủ mốc', 'Ready') },
-                  { id: 'learning', label: tr(lang, 'Đang học', 'Learning') },
-                  { id: 'consented', label: tr(lang, 'Đã đồng ý', 'Consented') },
-                ] as const
-              ).map((f) => (
-                <GlassButton
-                  key={f.id}
-                  variant={statusFilter === f.id ? 'primary' : 'subtle'}
-                  onClick={() => setStatusFilter(f.id)}
-                  className="min-h-[36px] px-3 py-1 rounded-xl text-xs font-semibold"
-                >
-                  {f.label}
-                </GlassButton>
-              ))}
-            </div>
-          </div>
-
-          {filtered.length > 0 ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs sm:text-sm">
-                <thead>
-                  <tr className="border-b border-slate-200/70 dark:border-white/10 text-slate-500 dark:text-slate-400">
-                    <th className="py-3 text-left font-medium">{tr(lang, 'Mã', 'ID')}</th>
-                    <th className="py-3 text-left font-medium">{tr(lang, 'Họ và tên', 'Full Name')}</th>
-                    <th className="py-3 text-left font-medium">{tr(lang, 'Đồng ý mặt', 'Consent')}</th>
-                    <th className="py-3 text-right font-medium">{tr(lang, 'Phiên', 'Sessions')}</th>
-                    <th className="py-3 text-right font-medium">{tr(lang, 'Mất TT (vòng 5)', 'Distr. (5x)')}</th>
-                    <th className="py-3 text-right font-medium">{tr(lang, 'SEI TB', 'Avg SEI')}</th>
-                    <th className="py-3 text-right font-medium">{tr(lang, 'Thao tác', 'Actions')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200/60 dark:divide-white/8">
-                  {filtered.map((s) => {
-                    const selected = inspectedStudent?.id === s.id;
-                    return (
-                      <tr
-                        key={s.id}
-                        className={`transition-colors ${
-                          selected
-                            ? 'bg-blue-500/10'
-                            : 'hover:bg-slate-200/40 dark:hover:bg-white/5'
-                        }`}
-                      >
-                        <td className="py-3 pr-3 font-mono font-semibold text-xs">{s.id}</td>
-                        <td className="py-3 pr-3">
-                          <button
-                            type="button"
-                            onClick={() => setInspectId(selected ? null : s.id)}
-                            className="font-semibold text-left hover:text-blue-600 dark:hover:text-cyan-400 cursor-pointer"
-                          >
-                            {s.name}
-                          </button>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {s.className} · {s.habitBaseline.ready ? tr(lang, 'Đủ mốc', 'Ready') : tr(lang, 'Đang học', 'Learning')}
-                          </div>
-                        </td>
-                        <td className="py-3">
-                          <button
-                            type="button"
-                            onClick={() => void toggleConsent(s)}
-                            className={`inline-flex items-center gap-1.5 text-xs font-semibold min-h-[36px] cursor-pointer ${
-                              s.consent.granted ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
-                            }`}
-                          >
-                            {s.consent.granted ? <ShieldCheck className="w-4 h-4" /> : <ShieldOff className="w-4 h-4" />}
-                            {s.consent.granted ? tr(lang, 'Đã đồng ý', 'Consented') : tr(lang, 'Chưa đồng ý', 'No consent')}
-                          </button>
-                        </td>
-                        <td className="py-3 text-right font-mono tabular-nums">{s.stats.sessions}</td>
-                        <td className="py-3 text-right font-mono tabular-nums">
-                          {s.stats.totalDistractions} ({s.stats.distractionStreak}/5 · {s.stats.alertCount} TB)
-                        </td>
-                        <td className="py-3 text-right font-mono tabular-nums font-bold">{s.stats.avgSei || '--'}</td>
-                        <td className="py-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => setInspectId(selected ? null : s.id)}
-                            aria-label="Inspect profile"
-                            className="p-2 hover:text-cyan-500 cursor-pointer"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEdit(s)}
-                            aria-label="Edit student"
-                            className="p-2 hover:text-blue-600 cursor-pointer"
-                          >
-                            <Edit3 className="w-4 h-4" />
-                          </button>
-                          {canDelete &&
-                            (confirmDeleteId === s.id ? (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await onDeleteStudent(s.id);
-                                  if (inspectId === s.id) setInspectId(null);
-                                  setConfirmDeleteId(null);
-                                }}
-                                className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-xs font-semibold ml-1 cursor-pointer"
-                              >
-                                {tr(lang, 'Xóa hẳn', 'Confirm')}
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(s.id)}
-                                aria-label="Delete student"
-                                className="p-2 hover:text-rose-500 cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            ))}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <EmptyState
-              icon={User}
-              title={
-                storage.students.length === 0
-                  ? tr(lang, 'Danh sách đang trống (0 người)', 'Roster is empty (0 people)')
-                  : tr(lang, 'Không có kết quả phù hợp', 'No matching profiles found')
-              }
-              description={
-                storage.students.length === 0
-                  ? tr(
-                      lang,
-                      'Bấm "Thêm người mới" để tạo hồ sơ đầu tiên trong kho lưu trữ.',
-                      'Click "Add Person" to add the first profile to your vault.'
-                    )
-                  : tr(lang, 'Thử thay đổi từ khóa tìm kiếm hoặc bộ lọc trạng thái.', 'Try clearing your search or changing the status filter.')
-              }
-              action={
-                storage.students.length === 0 ? (
-                  <GlassButton
-                    variant="primary"
-                    onClick={openNew}
-                    className="min-h-[42px] px-5 py-2 rounded-xl text-sm font-semibold"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>{tr(lang, 'Thêm người mới', 'Add Person')}</span>
-                  </GlassButton>
-                ) : undefined
-              }
-            />
-          )}
-        </GlassCard>
-
-        {/* Student Profile & Individual Analytics Drawer Card */}
-        {inspectedStudent && (
-          <GlassCard interactive={false} className="xl:col-span-5 rounded-3xl p-5 sm:p-6 space-y-5">
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200/70 dark:border-white/10">
-              <div>
-                <div className="text-xs font-mono text-blue-600 dark:text-cyan-400">
-                  {inspectedStudent.id} · {inspectedStudent.className} · {inspectedStudent.gender} ({inspectedStudent.birthYear})
-                </div>
-                <h2 className="text-lg sm:text-xl font-bold mt-0.5">{inspectedStudent.name}</h2>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setInspectId(null)}
-                  aria-label="Close profile panel"
-                  className="p-1.5 rounded-xl glass-subtle text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Individual Analytics Summary */}
-            <div className="grid grid-cols-3 gap-2.5 text-xs">
-              <div className="glass-subtle rounded-xl p-3">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">SEI TB</div>
-                <div className="mt-1 text-lg font-bold font-mono text-blue-600 dark:text-cyan-400">
-                  {inspectedStudent.stats.avgSei || inspectedStudent.habitBaseline.meanSei}
-                </div>
-              </div>
-              <div className="glass-subtle rounded-xl p-3">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">{tr(lang, 'Phút hợp lệ', 'Valid Min')}</div>
-                <div className="mt-1 text-lg font-bold font-mono">{inspectedStudent.stats.validMinutes}</div>
-              </div>
-              <div className="glass-subtle rounded-xl p-3">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">{tr(lang, 'Vector mặt', 'Face Vecs')}</div>
-                <div className="mt-1 text-lg font-bold font-mono">{inspectedStudent.faceSignatures.length}/14</div>
-              </div>
-            </div>
-
-            {/* Habit Baseline Breakdown */}
-            <div className="glass-subtle rounded-2xl p-4 space-y-2.5">
-              <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                {tr(lang, 'Ngưỡng Habit Baseline cá nhân', 'Personal Habit Baseline')}
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs font-mono">
-                <div>EAR: {inspectedStudent.habitBaseline.usualEar}</div>
-                <div>MAR: {inspectedStudent.habitBaseline.usualMar}</div>
-                <div>BPM: {inspectedStudent.habitBaseline.usualBpm}/ph</div>
-                <div>PERCLOS: {(inspectedStudent.habitBaseline.thrPerclos * 100).toFixed(0)}%</div>
-                <div>Yaw/Pitch: {inspectedStudent.habitBaseline.thrLookYaw}°/{inspectedStudent.habitBaseline.thrLookPitch}°</div>
-                <div>CI Band: {inspectedStudent.habitBaseline.ciLow}–{inspectedStudent.habitBaseline.ciHigh}</div>
-              </div>
-              {inspectedStudent.habitBaseline.autoDescription && (
-                <p className="text-xs text-slate-600 dark:text-slate-300 pt-2 border-t border-slate-200/70 dark:border-white/10 leading-relaxed">
-                  {inspectedStudent.habitBaseline.autoDescription}
-                </p>
-              )}
-            </div>
-
-            {/* Session History */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between text-xs font-bold">
-                <span>{tr(lang, 'Lịch sử phiên đo gần đây', 'Session History')}</span>
-                <span className="font-mono text-slate-500">{inspectedSessions.length}</span>
-              </div>
-              {inspectedSessions.length > 0 ? (
-                <div className="divide-y divide-slate-200/70 dark:divide-white/10 max-h-56 overflow-y-auto text-xs">
-                  {inspectedSessions.slice(0, 8).map((ses) => (
-                    <div key={ses.id} className="py-2.5 flex items-center justify-between gap-3">
-                      <div>
-                        <div className="font-semibold font-mono">
-                          SEI {ses.avgSei} · EAR {ses.avgEar} · MAR {ses.avgMar}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {new Date(ses.endedAt).toLocaleString(lang === 'en' ? 'en-US' : 'vi-VN')}
-                        </div>
-                      </div>
-                      <div className="text-right font-mono tabular-nums">
-                        <div>{ses.durationMin}m</div>
-                        <div className="text-[11px] text-amber-500">{ses.distractionsInSession}x</div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {tr(lang, 'Chưa có phiên đo nào cho hồ sơ này.', 'No sessions recorded for this profile yet.')}
-                </p>
-              )}
-            </div>
-          </GlassCard>
-        )}
-      </div>
-
-      {/* Add / Edit Modal */}
-      <ModalShell open={Boolean(editing)} onClose={() => setEditing(null)} maxWidth="max-w-md">
-        {editing && (
-          <>
-            <h2 className="text-lg font-bold">
-              {isNew ? tr(lang, 'Thêm người mới', 'Add New Person') : tr(lang, 'Chỉnh sửa hồ sơ', 'Edit Profile')}
-            </h2>
-            {formError && <p className="text-xs text-rose-500 font-medium">{formError}</p>}
-            <div className="space-y-3 text-sm">
-              <label className="block space-y-1">
-                <span className="text-xs text-slate-500 dark:text-slate-400">{tr(lang, 'Mã định danh', 'Profile ID')}</span>
-                <input
-                  type="text"
-                  value={editing.id}
-                  disabled={!isNew}
-                  onChange={(e) => setEditing({ ...editing, id: e.target.value.toUpperCase() })}
-                  className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-xs text-slate-500 dark:text-slate-400">{tr(lang, 'Họ và tên', 'Full Name')}</span>
-                <input
-                  type="text"
-                  autoFocus
-                  value={editing.name}
-                  onChange={(e) => setEditing({ ...editing, name: e.target.value })}
-                  className="glass-input w-full rounded-xl px-3.5 py-2.5"
-                />
-              </label>
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block space-y-1">
-                  <span className="text-xs text-slate-500 dark:text-slate-400">{tr(lang, 'Năm sinh', 'Birth Year')}</span>
-                  <input
-                    type="number"
-                    value={editing.birthYear}
-                    onChange={(e) => setEditing({ ...editing, birthYear: Number(e.target.value) })}
-                    className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-xs text-slate-500 dark:text-slate-400">{tr(lang, 'Giới tính', 'Gender')}</span>
-                  <select
-                    value={editing.gender}
-                    onChange={(e) => setEditing({ ...editing, gender: e.target.value as Gender })}
-                    className="glass-input w-full rounded-xl px-3.5 py-2.5"
-                  >
-                    <option value="Nam">Nam</option>
-                    <option value="Nữ">Nữ</option>
-                    <option value="Khác">Khác</option>
-                  </select>
-                </label>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <GlassButton
-                onClick={() => setEditing(null)}
-                className="min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium"
-              >
-                {tr(lang, 'Hủy', 'Cancel')}
-              </GlassButton>
-              <GlassButton
-                variant="primary"
-                onClick={() => void handleSave()}
-                className="min-h-[42px] px-5 py-2 rounded-xl text-sm font-semibold"
-              >
-                {tr(lang, 'Lưu vào Storage', 'Save to Storage')}
-              </GlassButton>
-            </div>
-          </>
-        )}
-      </ModalShell>
-    </div>
-  );
-}
 
 export interface LiveStreamPoint {
   label: string;
@@ -551,11 +49,40 @@ interface AnalysisViewProps {
   storage: StorageSnapshot;
   selectedStudentId: string;
   liveStreamSeries?: LiveStreamPoint[];
+  liveDetectedObjects?: LiveDetectedObject[];
   chatMessages?: BotChatMessage[];
   onSetChatMessages?: Dispatch<SetStateAction<BotChatMessage[]>>;
   externalBotError?: string;
   onSelectStudent: (id: string) => void;
   onRunBotSync: (targetId: string) => Promise<void>;
+}
+
+type EvalGroundTruth =
+  | 'SMARTPHONE_FRONT'
+  | 'SMARTPHONE_REAR'
+  | 'SCIENTIFIC_CALCULATOR'
+  | 'BASIC_CALCULATOR'
+  | 'OTHER_OR_UNKNOWN';
+
+type EvalBucket = 'SMARTPHONE' | 'HANDHELD_CALCULATOR' | 'UNKNOWN_OR_OTHER';
+
+interface EvalTestCase {
+  id: string;
+  file: File;
+  previewUrl: string;
+  groundTruth: EvalGroundTruth;
+  predictedBucket?: EvalBucket;
+  predictedLabelVi?: string;
+  confidence?: number;
+  inferenceMs?: number;
+  visualEvidence?: string[];
+  status: 'pending' | 'done' | 'error';
+}
+
+function toGroundTruthBucket(gt: EvalGroundTruth): EvalBucket {
+  if (gt === 'SMARTPHONE_FRONT' || gt === 'SMARTPHONE_REAR') return 'SMARTPHONE';
+  if (gt === 'SCIENTIFIC_CALCULATOR' || gt === 'BASIC_CALCULATOR') return 'HANDHELD_CALCULATOR';
+  return 'UNKNOWN_OR_OTHER';
 }
 
 const COMPARE_COLORS = ['#3B82F6', '#10B981', '#EF4444', '#F59E0B', '#22D3EE', '#8B5CF6'];
@@ -693,6 +220,7 @@ export function AnalysisView({
   storage,
   selectedStudentId,
   liveStreamSeries = [],
+  liveDetectedObjects = [],
   chatMessages: externalChatMessages,
   onSetChatMessages,
   externalBotError,
@@ -709,6 +237,18 @@ export function AnalysisView({
   const [botError, setBotError] = useState('');
   const [chatInput, setChatInput] = useState('');
   const objectImageInputRef = useRef<HTMLInputElement | null>(null);
+  const evalImagesInputRef = useRef<HTMLInputElement | null>(null);
+  const [evalDefaultTruth, setEvalDefaultTruth] = useState<EvalGroundTruth>('SCIENTIFIC_CALCULATOR');
+  const [evalCases, setEvalCases] = useState<EvalTestCase[]>([]);
+  const evalCasesRef = useRef<EvalTestCase[]>([]);
+  evalCasesRef.current = evalCases;
+  const [runningBenchmark, setRunningBenchmark] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      evalCasesRef.current.forEach((tc) => URL.revokeObjectURL(tc.previewUrl));
+    };
+  }, []);
   const [localChatMessages, setLocalChatMessages] = useState<BotChatMessage[]>(() => [
     {
       id: 'BOT_WELCOME',
@@ -970,6 +510,7 @@ export function AnalysisView({
       query: raw,
       storage,
       selectedTargetId: effectiveTarget,
+      liveDetectedObjects,
     });
 
     if (res.targetStudentId && res.targetStudentId !== 'ALL') {
@@ -996,10 +537,37 @@ export function AnalysisView({
       }
     }
 
+    let finalReplyText = res.replyText;
+    // Enhance natural-language Q&A via server Gemini when online and not a direct chart/sync macro
+    const looksNaturalQuestion =
+      res.syncAction === 'none' && raw.length >= 12 && typeof navigator !== 'undefined' && navigator.onLine;
+    if (looksNaturalQuestion) {
+      setAnalyzing(true);
+      try {
+        const aiAnswer = await callServerBotChat({
+          message: raw,
+          storage,
+          lang,
+        });
+        finalReplyText = aiAnswer.reply;
+        if (
+          aiAnswer.suggestedChartStudentId &&
+          storage.students.some((s) => s.id === aiAnswer.suggestedChartStudentId)
+        ) {
+          setTargetId(aiAnswer.suggestedChartStudentId);
+          onSelectStudent(aiAnswer.suggestedChartStudentId);
+        }
+      } catch {
+        // Keep local grounded bot summary seamlessly when Gemini or network is unavailable
+      } finally {
+        setAnalyzing(false);
+      }
+    }
+
     const botMsg: BotChatMessage = {
       id: `BOT_${Date.now()}_${Math.floor(Math.random() * 999)}`,
       role: 'bot',
-      text: res.replyText,
+      text: finalReplyText,
       timestamp: new Date().toISOString(),
       chartTitle: res.chartTitle,
       chartMode: res.chartMode,
@@ -1041,6 +609,72 @@ export function AnalysisView({
       );
     } finally {
       setRecognizingImage(false);
+    }
+  };
+
+  const handleAddEvalFiles = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const valid = Array.from(files).filter((f) => f.type.startsWith('image/'));
+    if (valid.length === 0) return;
+    const nextCases: EvalTestCase[] = valid.map((f, idx) => ({
+      id: `EVAL_${Date.now()}_${idx}_${Math.floor(Math.random() * 999)}`,
+      file: f,
+      previewUrl: URL.createObjectURL(f),
+      groundTruth: evalDefaultTruth,
+      status: 'pending',
+    }));
+    setEvalCases((prev) => [...prev, ...nextCases].slice(-40));
+  };
+
+  const handleRunRealBenchmark = async () => {
+    if (evalCases.length === 0 || runningBenchmark) return;
+    setRunningBenchmark(true);
+    try {
+      const updated: EvalTestCase[] = [];
+      for (const tc of evalCases) {
+        try {
+          const res = await recognizeObjectsInImageFile(tc.file, lang);
+          const phoneOrCalc = res.items.find(
+            (i) =>
+              i.category === 'cell phone' ||
+              i.category === 'calculator' ||
+              i.category === 'unknown electronic device' ||
+              i.fineGrainedClass === 'SMARTPHONE' ||
+              i.fineGrainedClass === 'HANDHELD_CALCULATOR' ||
+              i.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE'
+          ) || res.items[0];
+
+          let bucket: EvalBucket = 'UNKNOWN_OR_OTHER';
+          const fg: FineGrainedDeviceClass | undefined = phoneOrCalc?.fineGrainedClass;
+          if (fg === 'SMARTPHONE' || phoneOrCalc?.category === 'cell phone') {
+            bucket = 'SMARTPHONE';
+          } else if (fg === 'HANDHELD_CALCULATOR' || phoneOrCalc?.category === 'calculator') {
+            bucket = 'HANDHELD_CALCULATOR';
+          }
+
+          updated.push({
+            ...tc,
+            predictedBucket: bucket,
+            predictedLabelVi: phoneOrCalc?.labelVi || tr(lang, 'Không phát hiện thiết bị', 'No device detected'),
+            confidence: phoneOrCalc?.confidence ?? 0,
+            inferenceMs: res.inferenceMs,
+            visualEvidence: phoneOrCalc?.visualEvidence,
+            status: 'done',
+          });
+        } catch {
+          updated.push({
+            ...tc,
+            predictedBucket: 'UNKNOWN_OR_OTHER',
+            predictedLabelVi: tr(lang, 'Lỗi phân tích ảnh', 'Analysis error'),
+            confidence: 0,
+            inferenceMs: 0,
+            status: 'error',
+          });
+        }
+      }
+      setEvalCases(updated);
+    } finally {
+      setRunningBenchmark(false);
     }
   };
 
@@ -1161,7 +795,7 @@ export function AnalysisView({
           icon={TrendingUp}
           tone="primary"
           label={tr(lang, 'Ngưỡng Gaze & Đầu', 'Gaze & Head Pose Thr')}
-          value={student ? `${student.habitBaseline.thrLookYaw}°/${student.habitBaseline.thrLookPitch}°` : '22° / 18°'}
+          value={student ? `${student.habitBaseline.thrLookYaw}°/${student.habitBaseline.thrLookPitch}°` : '35° / 35°'}
           meta={student ? `Gaze H/V: ${student.habitBaseline.thrGazeH}/${student.habitBaseline.thrGazeV}` : tr(lang, 'Yaw/Pitch tiêu chuẩn', 'Standard Yaw/Pitch')}
         />
       </div>
@@ -1851,8 +1485,14 @@ export function AnalysisView({
                         />
                         {(msg.detectedItems || []).map((item, idx) => {
                           if (!item.bbox) return null;
+                          const isUnknownDev =
+                            !item.isDistractor &&
+                            (item.category === 'unknown electronic device' ||
+                              item.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE' ||
+                              item.classificationStatus === 'INSUFFICIENT_EVIDENCE');
                           const isNeutralSafe =
                             !item.isDistractor &&
+                            !isUnknownDev &&
                             (item.objectRole === 'decor' ||
                               item.objectRole === 'household' ||
                               item.usageStatus === 'unused_background');
@@ -1861,9 +1501,11 @@ export function AnalysisView({
                               key={`${item.category}-${idx}`}
                               className={`absolute border-2 rounded-md pointer-events-none ${
                                 !item.isDistractor
-                                  ? isNeutralSafe
-                                    ? 'border-sky-400 bg-sky-500/10'
-                                    : 'border-emerald-400 bg-emerald-500/10'
+                                  ? isUnknownDev
+                                    ? 'border-indigo-400 bg-indigo-500/10'
+                                    : isNeutralSafe
+                                      ? 'border-sky-400 bg-sky-500/10'
+                                      : 'border-emerald-400 bg-emerald-500/10'
                                   : item.category === 'cell phone'
                                     ? 'border-rose-500 bg-rose-500/10'
                                     : 'border-amber-400 bg-amber-500/10'
@@ -1878,15 +1520,17 @@ export function AnalysisView({
                               <span
                                 className={`inline-block px-1.5 py-0.5 text-[10px] font-bold text-white rounded-br-md whitespace-nowrap ${
                                   !item.isDistractor
-                                    ? isNeutralSafe
-                                      ? 'bg-sky-600/95'
-                                      : 'bg-emerald-600/95'
+                                    ? isUnknownDev
+                                      ? 'bg-indigo-600/95'
+                                      : isNeutralSafe
+                                        ? 'bg-sky-600/95'
+                                        : 'bg-emerald-600/95'
                                     : item.category === 'cell phone'
                                       ? 'bg-rose-600/95'
                                       : 'bg-amber-600/95'
                                 }`}
                               >
-                                {!item.isDistractor ? (isNeutralSafe ? '🏠 ' : '✓ ') : '⚠ '}
+                                {!item.isDistractor ? (isUnknownDev ? '🔍 ' : isNeutralSafe ? '🏠 ' : '✓ ') : '⚠ '}
                                 {item.labelVi} {Math.round(item.confidence * 100)}%
                               </span>
                             </div>
@@ -1897,8 +1541,14 @@ export function AnalysisView({
                       {msg.detectedItems && msg.detectedItems.length > 0 && (
                         <div className="divide-y divide-slate-200/60 dark:divide-slate-700/50 rounded-xl glass-subtle px-3 py-1">
                           {msg.detectedItems.map((item, idx) => {
+                            const isUnknownDev =
+                              !item.isDistractor &&
+                              (item.category === 'unknown electronic device' ||
+                                item.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE' ||
+                                item.classificationStatus === 'INSUFFICIENT_EVIDENCE');
                             const isNeutralSafe =
                               !item.isDistractor &&
+                              !isUnknownDev &&
                               (item.objectRole === 'decor' ||
                                 item.objectRole === 'household' ||
                                 item.usageStatus === 'unused_background');
@@ -1912,15 +1562,17 @@ export function AnalysisView({
                                     <span
                                       className={
                                         !item.isDistractor
-                                          ? isNeutralSafe
-                                            ? 'text-sky-600 dark:text-sky-400 font-bold'
-                                            : 'text-emerald-600 dark:text-emerald-400 font-bold'
+                                          ? isUnknownDev
+                                            ? 'text-indigo-600 dark:text-indigo-400 font-bold'
+                                            : isNeutralSafe
+                                              ? 'text-sky-600 dark:text-sky-400 font-bold'
+                                              : 'text-emerald-600 dark:text-emerald-400 font-bold'
                                           : item.category === 'cell phone'
                                             ? 'text-rose-600 dark:text-rose-400 font-bold'
                                             : 'text-amber-600 dark:text-amber-400 font-bold'
                                       }
                                     >
-                                      {!item.isDistractor ? (isNeutralSafe ? '🏠' : '✓') : '⚠'}
+                                      {!item.isDistractor ? (isUnknownDev ? '🔍' : isNeutralSafe ? '🏠' : '✓') : '⚠'}
                                     </span>
                                     <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
                                       {item.labelVi}
@@ -1929,32 +1581,46 @@ export function AnalysisView({
                                     <span className="text-slate-500 dark:text-slate-400">
                                       {Math.round(item.confidence * 100)}%
                                     </span>
+                                    {item.classificationStatus && (
+                                      <span className="px-1 py-0.2 rounded bg-slate-500/15 text-[9.5px] text-slate-600 dark:text-slate-300">
+                                        {item.classificationStatus}
+                                      </span>
+                                    )}
                                   </div>
                                   <span
                                     className={`shrink-0 font-semibold ${
                                       !item.isDistractor
-                                        ? isNeutralSafe
-                                          ? 'text-sky-600 dark:text-sky-400'
-                                          : 'text-emerald-600 dark:text-emerald-400'
+                                        ? isUnknownDev
+                                          ? 'text-indigo-600 dark:text-indigo-400'
+                                          : isNeutralSafe
+                                            ? 'text-sky-600 dark:text-sky-400'
+                                            : 'text-emerald-600 dark:text-emerald-400'
                                         : item.category === 'cell phone'
                                           ? 'text-rose-600 dark:text-rose-400'
                                           : 'text-amber-600 dark:text-amber-400'
                                     }`}
                                   >
                                     {!item.isDistractor
-                                      ? item.objectRole === 'decor'
-                                        ? tr(lang, 'Đồ trang trí · An toàn', 'Decor · Safe')
-                                        : item.objectRole === 'household'
-                                          ? tr(lang, 'Đồ gia dụng · An toàn', 'Household · Safe')
-                                          : item.usageStatus === 'unused_background'
-                                            ? tr(lang, 'Vật nền · Chưa dùng', 'Idle Background')
-                                            : tr(lang, 'Học tập · Tập trung', 'Study · Focused')
+                                      ? isUnknownDev
+                                        ? tr(lang, 'Chưa đủ chứng cứ · An toàn', 'Uncertain · No Alert')
+                                        : item.objectRole === 'decor'
+                                          ? tr(lang, 'Đồ trang trí · An toàn', 'Decor · Safe')
+                                          : item.objectRole === 'household'
+                                            ? tr(lang, 'Đồ gia dụng · An toàn', 'Household · Safe')
+                                            : item.usageStatus === 'unused_background'
+                                              ? tr(lang, 'Vật nền · Chưa dùng', 'Idle Background')
+                                              : tr(lang, 'Học tập · Tập trung', 'Study · Focused')
                                       : tr(lang, 'Gây mất tập trung', 'Distractor')}
                                   </span>
                                 </div>
                                 {item.usageVerdictVi && (
                                   <div className="text-[10.5px] font-sans text-slate-500 dark:text-slate-400 pl-4">
                                     {item.usageVerdictVi}
+                                  </div>
+                                )}
+                                {item.visualEvidence && item.visualEvidence.length > 0 && (
+                                  <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 pl-4">
+                                    {tr(lang, 'Chứng cứ thị giác:', 'Visual evidence:')} {item.visualEvidence.join(' · ')}
                                   </div>
                                 )}
                               </div>
@@ -2106,6 +1772,302 @@ export function AnalysisView({
           </GlassCard>
         </div>
       </div>
+
+      {/* Real Fine-Grained Smartphone vs Handheld Calculator Confusion Matrix Lab */}
+      <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base sm:text-lg font-bold flex items-center gap-2">
+              <Eye className="w-4 h-4 text-indigo-500" />
+              <span>
+                {tr(
+                  lang,
+                  'Kiểm thử & Ma trận nhầm lẫn (Điện thoại vs Máy tính cầm tay)',
+                  'Fine-Grained Confusion Matrix Lab (Smartphone vs Handheld Calculator)'
+                )}
+              </span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {tr(
+                lang,
+                'Tải lên ảnh kiểm thử kèm nhãn thực tế để đo Precision, Recall, F1-score, tỷ lệ nhầm Điện thoại ↔ Máy tính và độ trễ thật.',
+                'Upload labeled test photos to measure real Precision, Recall, F1-score, Phone ↔ Calculator confusion rate, and inference latency.'
+              )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={evalDefaultTruth}
+              onChange={(e) => setEvalDefaultTruth(e.target.value as EvalGroundTruth)}
+              className="glass-input rounded-xl px-3 py-2 text-xs font-semibold min-h-[38px]"
+            >
+              <option value="SCIENTIFIC_CALCULATOR">
+                {tr(lang, 'Nhãn mặc định: Máy tính cầm tay', 'Default GT: Handheld Calculator')}
+              </option>
+              <option value="BASIC_CALCULATOR">
+                {tr(lang, 'Nhãn mặc định: Máy tính cơ bản', 'Default GT: Basic Calculator')}
+              </option>
+              <option value="SMARTPHONE_FRONT">
+                {tr(lang, 'Nhãn mặc định: Điện thoại (Mặt trước)', 'Default GT: Smartphone (Front)')}
+              </option>
+              <option value="SMARTPHONE_REAR">
+                {tr(lang, 'Nhãn mặc định: Điện thoại (Mặt sau)', 'Default GT: Smartphone (Rear)')}
+              </option>
+              <option value="OTHER_OR_UNKNOWN">
+                {tr(lang, 'Nhãn mặc định: Thiết bị chưa rõ / Khác', 'Default GT: Unknown / Other')}
+              </option>
+            </select>
+
+            <GlassButton
+              onClick={() => evalImagesInputRef.current?.click()}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{tr(lang, 'Thêm ảnh kiểm thử', 'Add Test Images')}</span>
+            </GlassButton>
+            <input
+              ref={evalImagesInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={(e) => {
+                handleAddEvalFiles(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+
+            <GlassButton
+              variant="primary"
+              disabled={evalCases.length === 0 || runningBenchmark}
+              onClick={() => void handleRunRealBenchmark()}
+              className="min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${runningBenchmark ? 'animate-spin' : ''}`} />
+              <span>
+                {runningBenchmark
+                  ? tr(lang, 'Đang chạy đánh giá...', 'Running Benchmark...')
+                  : tr(lang, 'Chạy đánh giá thật', 'Run Real Evaluation')}
+              </span>
+            </GlassButton>
+
+            {evalCases.length > 0 && (
+              <GlassButton
+                onClick={() => {
+                  evalCases.forEach((c) => URL.revokeObjectURL(c.previewUrl));
+                  setEvalCases([]);
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{tr(lang, 'Xóa mẫu', 'Clear')}</span>
+              </GlassButton>
+            )}
+          </div>
+        </div>
+
+        {evalCases.length === 0 ? (
+          <div className="glass-subtle rounded-2xl p-6 text-center text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+            {tr(
+              lang,
+              '0 mẫu kiểm thử. Bấm "Thêm ảnh kiểm thử" (chọn được nhiều ảnh cùng lúc: mặt trước/mặt sau điện thoại, máy tính Casio/khoa học, vật bị khuất) rồi bấm "Chạy đánh giá thật".',
+              '0 test samples loaded. Click "Add Test Images" (multi-select smartphone front/rear, scientific calculators, occluded devices) then "Run Real Evaluation".'
+            )}
+          </div>
+        ) : (
+          <>
+            {(() => {
+              const completed = evalCases.filter((c) => c.status === 'done' && c.predictedBucket);
+              const buckets: EvalBucket[] = ['SMARTPHONE', 'HANDHELD_CALCULATOR', 'UNKNOWN_OR_OTHER'];
+              const matrix: Record<EvalBucket, Record<EvalBucket, number>> = {
+                SMARTPHONE: { SMARTPHONE: 0, HANDHELD_CALCULATOR: 0, UNKNOWN_OR_OTHER: 0 },
+                HANDHELD_CALCULATOR: { SMARTPHONE: 0, HANDHELD_CALCULATOR: 0, UNKNOWN_OR_OTHER: 0 },
+                UNKNOWN_OR_OTHER: { SMARTPHONE: 0, HANDHELD_CALCULATOR: 0, UNKNOWN_OR_OTHER: 0 },
+              };
+              completed.forEach((c) => {
+                const gt = toGroundTruthBucket(c.groundTruth);
+                const pred = c.predictedBucket!;
+                matrix[gt][pred] += 1;
+              });
+
+              const calcMetricsFor = (b: EvalBucket) => {
+                const tp = matrix[b][b];
+                const fp = buckets.reduce((acc, r) => (r !== b ? acc + matrix[r][b] : acc), 0);
+                const fn = buckets.reduce((acc, col) => (col !== b ? acc + matrix[b][col] : acc), 0);
+                const precision = tp + fp > 0 ? tp / (tp + fp) : null;
+                const recall = tp + fn > 0 ? tp / (tp + fn) : null;
+                const f1 =
+                  precision !== null && recall !== null && precision + recall > 0
+                    ? (2 * precision * recall) / (precision + recall)
+                    : null;
+                return { precision, recall, f1, support: tp + fn };
+              };
+
+              const phoneMetrics = calcMetricsFor('SMARTPHONE');
+              const calcMetrics = calcMetricsFor('HANDHELD_CALCULATOR');
+              const phoneTotal = buckets.reduce((acc, c) => acc + matrix.SMARTPHONE[c], 0);
+              const calcTotal = buckets.reduce((acc, c) => acc + matrix.HANDHELD_CALCULATOR[c], 0);
+              const phoneAsCalcErr =
+                phoneTotal > 0 ? `${((matrix.SMARTPHONE.HANDHELD_CALCULATOR / phoneTotal) * 100).toFixed(1)}%` : '--';
+              const calcAsPhoneErr =
+                calcTotal > 0 ? `${((matrix.HANDHELD_CALCULATOR.SMARTPHONE / calcTotal) * 100).toFixed(1)}%` : '--';
+              const avgLatency =
+                completed.length > 0
+                  ? `${Math.round(completed.reduce((acc, c) => acc + (c.inferenceMs || 0), 0) / completed.length)} ms`
+                  : '--';
+
+              const fmtPct = (v: number | null) => (v === null ? '--' : `${(v * 100).toFixed(1)}%`);
+
+              return (
+                <div className="space-y-4">
+                  {completed.length > 0 && (
+                    <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+                      <div className="glass-subtle rounded-2xl p-3">
+                        <div className="text-slate-500 dark:text-slate-400">Smartphone P / R / F1</div>
+                        <div className="mt-1 font-mono font-bold text-sm">
+                          {fmtPct(phoneMetrics.precision)} / {fmtPct(phoneMetrics.recall)} / {fmtPct(phoneMetrics.f1)}
+                        </div>
+                      </div>
+                      <div className="glass-subtle rounded-2xl p-3">
+                        <div className="text-slate-500 dark:text-slate-400">Calculator P / R / F1</div>
+                        <div className="mt-1 font-mono font-bold text-sm">
+                          {fmtPct(calcMetrics.precision)} / {fmtPct(calcMetrics.recall)} / {fmtPct(calcMetrics.f1)}
+                        </div>
+                      </div>
+                      <div className="glass-subtle rounded-2xl p-3">
+                        <div className="text-slate-500 dark:text-slate-400">
+                          {tr(lang, 'Nhầm ĐT → Máy tính', 'Phone → Calc Error')}
+                        </div>
+                        <div className="mt-1 font-mono font-bold text-sm text-rose-600 dark:text-rose-400">
+                          {phoneAsCalcErr}
+                        </div>
+                      </div>
+                      <div className="glass-subtle rounded-2xl p-3">
+                        <div className="text-slate-500 dark:text-slate-400">
+                          {tr(lang, 'Nhầm Máy tính → ĐT', 'Calc → Phone Error')}
+                        </div>
+                        <div className="mt-1 font-mono font-bold text-sm text-amber-600 dark:text-amber-400">
+                          {calcAsPhoneErr}
+                        </div>
+                      </div>
+                      <div className="glass-subtle rounded-2xl p-3">
+                        <div className="text-slate-500 dark:text-slate-400">
+                          {tr(lang, 'Độ trễ TB', 'Avg Latency')}
+                        </div>
+                        <div className="mt-1 font-mono font-bold text-sm">{avgLatency}</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {completed.length > 0 && (
+                    <div className="glass-subtle rounded-2xl p-4 overflow-x-auto">
+                      <div className="text-xs font-bold mb-2">
+                        {tr(lang, `Ma trận nhầm lẫn (${completed.length} mẫu đã đo thật)`, `Confusion Matrix (${completed.length} measured samples)`)}
+                      </div>
+                      <table className="w-full text-xs font-mono text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200/70 dark:border-white/10 text-slate-500 dark:text-slate-400">
+                            <th className="py-1.5 pr-3">{tr(lang, 'Thực tế \\ Dự đoán', 'Actual \\ Pred')}</th>
+                            <th className="py-1.5 px-3">SMARTPHONE</th>
+                            <th className="py-1.5 px-3">HANDHELD_CALCULATOR</th>
+                            <th className="py-1.5 px-3">UNKNOWN_OR_OTHER</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/50 dark:divide-white/5">
+                          {buckets.map((gtRow) => (
+                            <tr key={gtRow}>
+                              <td className="py-1.5 pr-3 font-bold">{gtRow}</td>
+                              {buckets.map((predCol) => (
+                                <td
+                                  key={predCol}
+                                  className={`py-1.5 px-3 ${
+                                    gtRow === predCol
+                                      ? 'font-bold text-emerald-600 dark:text-emerald-400'
+                                      : matrix[gtRow][predCol] > 0
+                                        ? 'font-bold text-rose-600 dark:text-rose-400'
+                                        : 'opacity-60'
+                                  }`}
+                                >
+                                  {matrix[gtRow][predCol]}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 max-h-96 overflow-y-auto pr-1">
+                    {evalCases.map((tc) => {
+                      const expectedBucket = toGroundTruthBucket(tc.groundTruth);
+                      const isMatch = tc.status === 'done' && tc.predictedBucket === expectedBucket;
+                      return (
+                        <div key={tc.id} className="glass-subtle rounded-2xl p-3 flex gap-3 items-start text-xs">
+                          <img
+                            src={tc.previewUrl}
+                            alt={tc.file.name}
+                            className="w-16 h-16 rounded-xl object-cover shrink-0 border border-slate-300/50 dark:border-slate-700/50"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold truncate">{tc.file.name}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  URL.revokeObjectURL(tc.previewUrl);
+                                  setEvalCases((prev) => prev.filter((item) => item.id !== tc.id));
+                                }}
+                                className="text-slate-400 hover:text-rose-500"
+                                aria-label="Remove sample"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <select
+                              value={tc.groundTruth}
+                              onChange={(e) => {
+                                const nextGt = e.target.value as EvalGroundTruth;
+                                setEvalCases((prev) =>
+                                  prev.map((item) => (item.id === tc.id ? { ...item, groundTruth: nextGt } : item))
+                                );
+                              }}
+                              className="glass-input w-full rounded-lg px-2 py-1 text-[11px] font-medium"
+                            >
+                              <option value="SCIENTIFIC_CALCULATOR">{tr(lang, 'Máy tính cầm tay', 'Handheld Calculator')}</option>
+                              <option value="BASIC_CALCULATOR">{tr(lang, 'Máy tính cơ bản', 'Basic Calculator')}</option>
+                              <option value="SMARTPHONE_FRONT">{tr(lang, 'Điện thoại (Mặt trước)', 'Smartphone (Front)')}</option>
+                              <option value="SMARTPHONE_REAR">{tr(lang, 'Điện thoại (Mặt sau)', 'Smartphone (Rear)')}</option>
+                              <option value="OTHER_OR_UNKNOWN">{tr(lang, 'Thiết bị chưa rõ / Khác', 'Unknown / Other')}</option>
+                            </select>
+                            {tc.status === 'done' ? (
+                              <div className="space-y-0.5 font-mono text-[10.5px]">
+                                <div className={isMatch ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-rose-600 dark:text-rose-400 font-bold'}>
+                                  {isMatch ? '✓ MATCH' : '✕ MISMATCH'}: {tc.predictedBucket} ({Math.round((tc.confidence || 0) * 100)}% · {tc.inferenceMs}ms)
+                                </div>
+                                {tc.visualEvidence && tc.visualEvidence.length > 0 && (
+                                  <div className="text-slate-500 dark:text-slate-400 truncate">
+                                    {tc.visualEvidence.join(', ')}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-400">
+                                {tr(lang, 'Chờ chạy đánh giá...', 'Pending evaluation...')}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+          </>
+        )}
+      </GlassCard>
     </div>
   );
 }

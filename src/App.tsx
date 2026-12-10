@@ -14,7 +14,6 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  RefreshCw,
   Settings,
   Share2,
   ShieldCheck,
@@ -28,6 +27,7 @@ import type {
   AlertRecord,
   BotChatMessage,
   ClassContextId,
+  LiveDetectedObject,
   ObjectEvaluationSource,
   ObjectInteractionContext,
   ObjectPrimaryGroup,
@@ -38,7 +38,13 @@ import type {
   TeacherInvite,
 } from './types';
 import { tr } from './lib/i18n';
-import { auth, signInWithGoogle, signOutGoogle } from './lib/firebaseClient';
+import {
+  auth,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeNetworkAndSyncStatus,
+  type NetworkSyncState,
+} from './lib/firebaseClient';
 import {
   acceptTeacherInvite,
   createEmptySnapshot,
@@ -77,7 +83,12 @@ import {
 import { applySessionToStudent, createNewStudent } from './lib/storageClient';
 import { AuthGate } from './components/AuthGate';
 import { GlassButton } from './components/GlassTouch';
-import { SkeletonView } from './components/DashboardPrimitives';
+import {
+  OnlineSyncBadge,
+  SkeletonView,
+  StatusToastBanner,
+  type UiToastNotice,
+} from './components/DashboardPrimitives';
 import { OverviewView } from './components/OverviewView';
 import {
   CameraView,
@@ -85,7 +96,8 @@ import {
   type LiveTimelineSample,
   type MultiCommitItem,
 } from './components/CameraView';
-import { getDistractorGroupVi, getPrimaryGroupLabelVi } from './lib/objectLabels';
+import { getDistractorGroupVi, getPrimaryGroupLabelVi, translateObjectLabelVi } from './lib/objectLabels';
+import { prewarmCameraVisionModels } from './lib/aiModelRegistry';
 import {
   DEFAULT_WALLPAPER_PREFS,
   loadWallpaperPrefs,
@@ -154,8 +166,14 @@ export default function App() {
   const [liveSei, setLiveSei] = useState<number | null>(null);
   const [cameraRunning, setCameraRunning] = useState(false);
   const [liveStreamSeries, setLiveStreamSeries] = useState<LiveTimelineSample[]>([]);
+  const [liveDetectedObjects, setLiveDetectedObjects] = useState<LiveDetectedObject[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastAlert, setToastAlert] = useState<AlertRecord | null>(null);
+  const [statusNotice, setStatusNotice] = useState<UiToastNotice | null>(null);
+  const [networkSync, setNetworkSync] = useState<NetworkSyncState>({
+    online: true,
+    snapshotsSynced: true,
+  });
   const [wallpaperPrefs, setWallpaperPrefs] = useState<WallpaperPrefs>(DEFAULT_WALLPAPER_PREFS);
   const [activeStorageUid, setActiveStorageUid] = useState<string>('');
   const [sentInvites, setSentInvites] = useState<TeacherInvite[]>([]);
@@ -184,6 +202,39 @@ export default function App() {
   const targetStorageUid = activeStorageUid || user?.uid || '';
   const currentRole: StorageRole =
     user && targetStorageUid && targetStorageUid !== user.uid ? 'teacher' : 'owner';
+
+  const notifyStatus = useCallback((tone: UiToastNotice['tone'], message: string) => {
+    setStatusNotice({ id: Date.now(), tone, message });
+  }, []);
+
+  useEffect(() => {
+    if (!statusNotice) return;
+    const t = window.setTimeout(() => setStatusNotice(null), 4500);
+    return () => window.clearTimeout(t);
+  }, [statusNotice]);
+
+  useEffect(() => {
+    return subscribeNetworkAndSyncStatus(setNetworkSync);
+  }, []);
+
+  // Prewarm WASM & Camera AI models silently in background once logged in so "Bật camera" starts near-instantly
+  useEffect(() => {
+    if (!user || !storage) return;
+    const delegate = storage.settings.camera.delegate;
+    const maxFaces = Math.max(4, Math.min(8, storage.settings.camera.maxFaces || 6));
+    const timer = window.setTimeout(() => {
+      const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+        .requestIdleCallback;
+      if (ric) {
+        ric(() => {
+          void prewarmCameraVisionModels({ delegate, maxFaces });
+        }, { timeout: 2000 });
+      } else {
+        void prewarmCameraVisionModels({ delegate, maxFaces });
+      }
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [user, storage?.settings.camera.delegate, storage?.settings.camera.maxFaces]);
 
   // Fetch public app URL (handles Cloud Run service URL)
   useEffect(() => {
@@ -392,6 +443,7 @@ export default function App() {
 
   const handleForceSync = async () => {
     if (!user || !storageRef.current) return;
+    const langCur = storageRef.current.settings.lang;
     setSyncing(true);
     try {
       if (targetStorageUid === user.uid) {
@@ -400,6 +452,17 @@ export default function App() {
           photoURL: user.photoURL || '',
         });
       }
+      notifyStatus(
+        'success',
+        tr(langCur, 'Đã đồng bộ dữ liệu Cloud Firestore.', 'Cloud Firestore synced successfully.')
+      );
+    } catch (err) {
+      notifyStatus(
+        'error',
+        err instanceof Error
+          ? err.message
+          : tr(langCur, 'Đồng bộ chưa hoàn tất, dữ liệu được lưu tạm cục bộ.', 'Sync pending; changes cached locally.')
+      );
     } finally {
       setSyncing(false);
     }
@@ -770,6 +833,9 @@ export default function App() {
             const verdict: BotLiveObjectVerdict = {
               primaryGroup: aiResult.primaryGroup,
               subRole: aiResult.subRole,
+              fineGrainedClass: aiResult.fineGrainedClass,
+              classificationStatus: aiResult.classificationStatus,
+              visualEvidence: aiResult.visualEvidence,
               isDistractor: aiResult.isDistractor,
               isBeingUsed: Boolean(aiResult.isInteracting),
               reasonVi: aiResult.reasonVi,
@@ -786,10 +852,23 @@ export default function App() {
             const latestExisting =
               storageRef.current?.objects.find((o) => o.id === payload.id) || existing;
 
+            const finalAiCategory =
+              aiResult.fineGrainedClass === 'HANDHELD_CALCULATOR'
+                ? 'calculator'
+                : aiResult.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE'
+                  ? 'unknown electronic device'
+                  : payload.category;
+            const finalAiLabelVi =
+              aiResult.fineGrainedClass === 'HANDHELD_CALCULATOR'
+                ? translateObjectLabelVi('calculator')
+                : aiResult.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE'
+                  ? translateObjectLabelVi('unknown electronic device')
+                  : payload.labelVi;
+
             await upsertDetectedObjectDoc(storageUidSnapshot, {
               id: payload.id,
-              category: payload.category,
-              labelVi: payload.labelVi,
+              category: finalAiCategory,
+              labelVi: finalAiLabelVi,
               confidence: payload.confidence,
               isDistractor: aiResult.isDistractor,
               primaryGroup: aiResult.primaryGroup,
@@ -802,8 +881,8 @@ export default function App() {
             });
 
             const aiChatMsg = formatBotObjectContextChatMessage({
-              labelVi: payload.labelVi,
-              category: payload.category,
+              labelVi: finalAiLabelVi,
+              category: finalAiCategory,
               confidence: payload.confidence,
               primaryGroup: aiResult.primaryGroup,
               subRole: aiResult.subRole,
@@ -823,7 +902,7 @@ export default function App() {
             const groupTitle = getPrimaryGroupLabelVi(aiResult.primaryGroup, lang);
             await appendActivity(
               'AI Prompt · Trợ lý ảo',
-              `${groupTitle}: ${payload.labelVi}`,
+              `${groupTitle}: ${finalAiLabelVi}`,
               aiResult.reasonVi
             );
           } catch (err) {
@@ -1441,6 +1520,8 @@ export default function App() {
         )}
       </AnimatePresence>
 
+      <StatusToastBanner notice={statusNotice} onDismiss={() => setStatusNotice(null)} />
+
       {/* Desktop Collapsible SaaS Sidebar */}
       <motion.aside
         animate={reducedMotion ? undefined : { width: sidebarCollapsed ? 84 : 264 }}
@@ -1734,17 +1815,13 @@ export default function App() {
                 </GlassButton>
               )}
 
-              <button
-                type="button"
-                onClick={() => void handleForceSync()}
-                disabled={syncing}
-                title={tr(lang, 'Đồng bộ Cloud Storage', 'Sync Cloud Storage')}
-                aria-label={tr(lang, 'Đồng bộ Cloud Storage', 'Sync Cloud Storage')}
-                className="hidden sm:inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl glass-subtle text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-blue-500/35 transition-colors cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 text-emerald-500 ${syncing ? 'animate-spin' : ''}`} />
-                <span className="hidden xl:inline">{syncing ? tr(lang, 'Đang đồng bộ', 'Syncing') : tr(lang, 'Cloud OK', 'Cloud OK')}</span>
-              </button>
+              <OnlineSyncBadge
+                online={networkSync.online}
+                snapshotsSynced={networkSync.snapshotsSynced}
+                syncing={syncing}
+                onSync={() => void handleForceSync()}
+                lang={lang}
+              />
 
               <GlassButton
                 variant="primary"
@@ -1966,6 +2043,7 @@ export default function App() {
                 onUpdateCameraSettings={handleUpdateCameraSettings}
                 onLiveSeiChange={handleLiveSeiChange}
                 onLiveTimelineSample={handleLiveTimelineSample}
+                onLiveObjectsChange={setLiveDetectedObjects}
               />
             </div>
           )}
@@ -2038,6 +2116,7 @@ export default function App() {
                       storage={storage}
                       selectedStudentId={selectedStudentId}
                       liveStreamSeries={liveStreamSeries}
+                      liveDetectedObjects={liveDetectedObjects}
                       chatMessages={botChatMessages}
                       onSetChatMessages={setBotChatMessages}
                       externalBotError={botPromptError}

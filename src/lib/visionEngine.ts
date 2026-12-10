@@ -25,6 +25,32 @@ const MOUTH_RING_INDICES = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 3
 
 export const DISTRACTOR_OBJECT_HOLD_TARGET_MS = 2000;
 export const HEAD_DOWN_HOLD_TARGET_MS = 180000; // 3 minutes continuous head down during lecture/qa = distraction
+export const DEFAULT_LOOK_AWAY_YAW_DEG = 35;
+export const DEFAULT_LOOK_AWAY_UP_PITCH_DEG = 28;
+export const DEFAULT_HEAD_DOWN_PITCH_DEG = 35;
+
+export function resolveHeadPoseThresholds(params: {
+  baseline?: StudentProfile['habitBaseline'];
+  sensitivity: number;
+  context: ClassContextId;
+}): { yawLimit: number; headDownPitchLimit: number; lookUpPitchLimit: number } {
+  const { baseline, sensitivity, context } = params;
+  // Calibrated around ~35° so minor screen glances are not falsely penalized while clear turns/bows trigger reliably
+  const sensMult = [1.12, 1.0, 0.94, 0.88][sensitivity] ?? 1.0;
+  const baseYaw = Math.max(DEFAULT_LOOK_AWAY_YAW_DEG, baseline?.thrLookYaw ?? DEFAULT_LOOK_AWAY_YAW_DEG);
+  const basePitch = Math.max(DEFAULT_HEAD_DOWN_PITCH_DEG, baseline?.thrLookPitch ?? DEFAULT_HEAD_DOWN_PITCH_DEG);
+
+  const yawLimit = Number(
+    (baseYaw * (context === 'group_work' ? 1.35 : 1) * sensMult).toFixed(1)
+  );
+  const headDownPitchLimit = Number(
+    (basePitch * (context === 'note_taking' || context === 'exercise' ? 1.25 : 1) * sensMult).toFixed(1)
+  );
+  const lookUpPitchLimit = Number(
+    (Math.max(DEFAULT_LOOK_AWAY_UP_PITCH_DEG, basePitch * 0.8) * sensMult).toFixed(1)
+  );
+  return { yawLimit, headDownPitchLimit, lookUpPitchLimit };
+}
 
 function dist(a: LandmarkPoint, b: LandmarkPoint): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
@@ -53,6 +79,181 @@ export function getFaceBoundsCenter(pts: LandmarkPoint[]): { cx: number; cy: num
   };
 }
 
+interface OneEuroPointState {
+  x: number;
+  y: number;
+  dx: number;
+  dy: number;
+}
+
+interface OneEuroBoxState {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  dMinX: number;
+  dMinY: number;
+  dMaxX: number;
+  dMaxY: number;
+}
+
+export interface FaceOverlayFilterEntry {
+  trackId: string;
+  lastTimeMs: number;
+  points: OneEuroPointState[];
+  box: OneEuroBoxState;
+}
+
+export type FaceOverlaySmootherMap = Map<string, FaceOverlayFilterEntry>;
+
+export function createFaceOverlaySmootherState(): FaceOverlaySmootherMap {
+  return new Map<string, FaceOverlayFilterEntry>();
+}
+
+function oneEuroAlpha(cutoffHz: number, dtSec: number): number {
+  const tau = 1 / (2 * Math.PI * Math.max(0.05, cutoffHz));
+  return 1 / (1 + tau / Math.max(1 / 240, dtSec));
+}
+
+function stepOneEuroAxis(
+  prevX: number,
+  prevDx: number,
+  rawX: number,
+  dtSec: number,
+  minCutoffHz: number,
+  beta: number,
+  dCutoffHz: number,
+  deadZone: number
+): { x: number; dx: number } {
+  const rawDx = (rawX - prevX) / dtSec;
+  const aD = oneEuroAlpha(dCutoffHz, dtSec);
+  const edx = aD * rawDx + (1 - aD) * prevDx;
+  const delta = Math.abs(rawX - prevX);
+  const cutoff = minCutoffHz + beta * Math.abs(edx);
+  let a = oneEuroAlpha(cutoff, dtSec);
+  // Suppress sub-pixel micro-jitter softly when face is steady while still allowing slow drift
+  if (delta < deadZone) {
+    a = Math.min(a, 0.045);
+  } else if (delta < deadZone * 2) {
+    const t = (delta - deadZone) / deadZone;
+    a = 0.045 + (a - 0.045) * t;
+  }
+  const nextX = a * rawX + (1 - a) * prevX;
+  return { x: nextX, dx: edx };
+}
+
+/**
+ * Ultra-smooth adaptive One-Euro + micro-jitter dead-zone filtering for rendered
+ * 478 facial landmarks and face bounding boxes (kept separate from raw EAR/MAR biometric signals).
+ */
+export function smoothFacesForOverlay(params: {
+  stateMap: FaceOverlaySmootherMap;
+  faces: LandmarkPoint[][];
+  faceTrackIds: string[];
+  nowMs: number;
+}): {
+  smoothedFaces: LandmarkPoint[][];
+  smoothedBounds: { minX: number; minY: number; maxX: number; maxY: number }[];
+} {
+  const { stateMap, faces, faceTrackIds, nowMs } = params;
+
+  // Prune vanished tracks cleanly after 2.4s
+  for (const [id, entry] of stateMap.entries()) {
+    if (nowMs - entry.lastTimeMs > 2400) {
+      stateMap.delete(id);
+    }
+  }
+
+  const smoothedFaces: LandmarkPoint[][] = [];
+  const smoothedBounds: { minX: number; minY: number; maxX: number; maxY: number }[] = [];
+
+  for (let idx = 0; idx < faces.length; idx += 1) {
+    const pts = faces[idx];
+    const trackId = faceTrackIds[idx] || `face_${idx}`;
+
+    let rawMinX = 1;
+    let rawMinY = 1;
+    let rawMaxX = 0;
+    let rawMaxY = 0;
+    for (const p of pts) {
+      if (p.x < rawMinX) rawMinX = p.x;
+      if (p.y < rawMinY) rawMinY = p.y;
+      if (p.x > rawMaxX) rawMaxX = p.x;
+      if (p.y > rawMaxY) rawMaxY = p.y;
+    }
+
+    const existing = stateMap.get(trackId);
+    const dtMs = existing ? nowMs - existing.lastTimeMs : 0;
+    const rawCx = (rawMinX + rawMaxX) * 0.5;
+    const rawCy = (rawMinY + rawMaxY) * 0.5;
+    const prevCx = existing ? (existing.box.minX + existing.box.maxX) * 0.5 : rawCx;
+    const prevCy = existing ? (existing.box.minY + existing.box.maxY) * 0.5 : rawCy;
+    const suddenJump = existing ? Math.hypot(rawCx - prevCx, rawCy - prevCy) > 0.24 : false;
+
+    if (!existing || dtMs <= 0 || dtMs > 750 || existing.points.length !== pts.length || suddenJump) {
+      const freshEntry: FaceOverlayFilterEntry = {
+        trackId,
+        lastTimeMs: nowMs,
+        points: pts.map((p) => ({ x: p.x, y: p.y, dx: 0, dy: 0 })),
+        box: {
+          minX: rawMinX,
+          minY: rawMinY,
+          maxX: rawMaxX,
+          maxY: rawMaxY,
+          dMinX: 0,
+          dMinY: 0,
+          dMaxX: 0,
+          dMaxY: 0,
+        },
+      };
+      stateMap.set(trackId, freshEntry);
+      smoothedFaces.push(pts.map((p) => ({ x: p.x, y: p.y, z: p.z })));
+      smoothedBounds.push({ minX: rawMinX, minY: rawMinY, maxX: rawMaxX, maxY: rawMaxY });
+      continue;
+    }
+
+    const dtSec = Math.max(1 / 120, Math.min(0.12, dtMs / 1000));
+    existing.lastTimeMs = nowMs;
+
+    const nextPts: LandmarkPoint[] = new Array(pts.length);
+    for (let i = 0; i < pts.length; i += 1) {
+      const prevP = existing.points[i];
+      const rawP = pts[i];
+      const sx = stepOneEuroAxis(prevP.x, prevP.dx, rawP.x, dtSec, 0.85, 14.0, 1.0, 0.0015);
+      const sy = stepOneEuroAxis(prevP.y, prevP.dy, rawP.y, dtSec, 0.85, 14.0, 1.0, 0.0015);
+      prevP.x = sx.x;
+      prevP.dx = sx.dx;
+      prevP.y = sy.x;
+      prevP.dy = sy.dx;
+      nextPts[i] = { x: sx.x, y: sy.x, z: rawP.z };
+    }
+
+    const b = existing.box;
+    const sMinX = stepOneEuroAxis(b.minX, b.dMinX, rawMinX, dtSec, 0.65, 11.5, 1.0, 0.0022);
+    const sMinY = stepOneEuroAxis(b.minY, b.dMinY, rawMinY, dtSec, 0.65, 11.5, 1.0, 0.0022);
+    const sMaxX = stepOneEuroAxis(b.maxX, b.dMaxX, rawMaxX, dtSec, 0.65, 11.5, 1.0, 0.0022);
+    const sMaxY = stepOneEuroAxis(b.maxY, b.dMaxY, rawMaxY, dtSec, 0.65, 11.5, 1.0, 0.0022);
+    b.minX = sMinX.x;
+    b.dMinX = sMinX.dx;
+    b.minY = sMinY.x;
+    b.dMinY = sMinY.dx;
+    b.maxX = sMaxX.x;
+    b.dMaxX = sMaxX.dx;
+    b.maxY = sMaxY.x;
+    b.dMaxY = sMaxY.dx;
+
+    smoothedFaces.push(nextPts);
+    smoothedBounds.push({
+      minX: Math.min(b.minX, b.maxX - 0.02),
+      minY: Math.min(b.minY, b.maxY - 0.02),
+      maxX: Math.max(b.maxX, b.minX + 0.02),
+      maxY: Math.max(b.maxY, b.minY + 0.02),
+    });
+  }
+
+  return { smoothedFaces, smoothedBounds };
+}
+
 export function computeEar(pts: LandmarkPoint[], indices: number[]): number {
   if (pts.length < 400) return 0.28;
   const [p1, p2, p3, p4, p5, p6] = indices.map((i) => pts[i]);
@@ -72,6 +273,12 @@ export function computeMar(pts: LandmarkPoint[]): number {
   return dist(top, bottom) / h;
 }
 
+/**
+ * Hybrid 3D Z-depth + normalized nose–eye–chin geometric head pose estimator.
+ * - Yaw (>0 right, <0 left): blends lateral nose offset vs eye/cheek midlines with 3D eye/cheek depth differential.
+ * - Pitch (>0 head down, <0 head up): blends eye–nose–chin vertical ratios with 3D forehead–chin Z slope.
+ * - Roll: outer eye corner tilt angle.
+ */
 export function computeHeadPose(pts: LandmarkPoint[]): { yaw: number; pitch: number; roll: number } {
   if (pts.length < 460) return { yaw: 0, pitch: 0, roll: 0 };
   const nose = pts[1];
@@ -82,14 +289,48 @@ export function computeHeadPose(pts: LandmarkPoint[]): { yaw: number; pitch: num
   const leftEye = pts[33];
   const rightEye = pts[263];
 
-  const faceMidX = (leftCheek.x + rightCheek.x) / 2;
-  const faceW = Math.abs(rightCheek.x - leftCheek.x) || 0.2;
-  const yaw = ((nose.x - faceMidX) / (faceW * 0.5)) * 42;
+  const iod2d = Math.max(0.03, Math.hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y));
+  const eyeMidX = (leftEye.x + rightEye.x) * 0.5;
+  const eyeMidY = (leftEye.y + rightEye.y) * 0.5;
+  const faceMidX = (leftCheek.x + rightCheek.x) * 0.5;
+  const faceW = Math.max(iod2d * 1.12, Math.abs(rightCheek.x - leftCheek.x));
+  const anchorX = 0.55 * eyeMidX + 0.45 * faceMidX;
 
-  const faceMidY = (forehead.y + chin.y) / 2;
-  const faceH = Math.abs(chin.y - forehead.y) || 0.25;
-  const pitch = ((nose.y - faceMidY) / (faceH * 0.5) - 0.08) * 38;
+  const lateralRatio = (nose.x - anchorX) / (faceW * 0.5);
+  const yaw2dDeg = (Math.atan2(lateralRatio * 0.96, 1) * 180) / Math.PI * 1.42;
 
+  const hasYawZ =
+    leftEye.z !== undefined &&
+    rightEye.z !== undefined &&
+    leftCheek.z !== undefined &&
+    rightCheek.z !== undefined;
+  const zDiffYaw = hasYawZ
+    ? (0.62 * ((rightEye.z ?? 0) - (leftEye.z ?? 0)) +
+        0.38 * ((rightCheek.z ?? 0) - (leftCheek.z ?? 0))) /
+      iod2d
+    : 0;
+  const hasSignificantYawZ = hasYawZ && Math.abs(zDiffYaw) > 0.025;
+  const yaw3dDeg = (Math.atan2(zDiffYaw, 0.85) * 180) / Math.PI;
+  const rawYaw = hasSignificantYawZ ? 0.55 * yaw2dDeg + 0.45 * yaw3dDeg : yaw2dDeg;
+
+  const faceMidY = (forehead.y + chin.y) * 0.5;
+  const faceH = Math.max(iod2d * 1.25, Math.abs(chin.y - forehead.y));
+  const eyeToChin = Math.max(0.035, chin.y - eyeMidY);
+  const ratioEyeChin = (nose.y - eyeMidY) / eyeToChin;
+  const ratioForeheadChin = (nose.y - faceMidY) / (faceH * 0.5);
+  const pitch2dDeg =
+    (Math.atan2(0.56 * (ratioEyeChin - 0.25) + 0.44 * (ratioForeheadChin - 0.09), 0.58) * 180) /
+    Math.PI;
+
+  const hasPitchZ = forehead.z !== undefined && chin.z !== undefined;
+  const dzPitch = hasPitchZ ? (chin.z ?? 0) - (forehead.z ?? 0) : 0;
+  const zSlopePitch = dzPitch / Math.max(0.05, Math.abs(chin.y - forehead.y));
+  const hasSignificantPitchZ = hasPitchZ && Math.abs(dzPitch) > 0.02;
+  const pitch3dDeg = (Math.atan2(zSlopePitch - 0.04, 0.72) * 180) / Math.PI;
+  const rawPitch = hasSignificantPitchZ ? 0.52 * pitch2dDeg + 0.48 * pitch3dDeg : pitch2dDeg;
+
+  const yaw = Math.max(-80, Math.min(80, rawYaw));
+  const pitch = Math.max(-75, Math.min(75, rawPitch));
   const roll = (Math.atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x) * 180) / Math.PI;
   return {
     yaw: Number(yaw.toFixed(1)),
@@ -252,7 +493,7 @@ export function matchFacesToPersistentTracks(params: {
   const bounds = faces.map((pts) => getFaceBoundsCenter(pts));
   const sigs = faces.map((pts) => extractFaceSignature(pts));
 
-  const activePrev = prevTracks.filter((t) => now - t.lastSeenAt < 3200);
+  const activePrev = prevTracks.filter((t) => now - t.lastSeenAt < 4200);
   const pairs: { faceIdx: number; trackIdx: number; cost: number }[] = [];
 
   for (let i = 0; i < faces.length; i++) {
@@ -261,10 +502,12 @@ export function matchFacesToPersistentTracks(params: {
     for (let j = 0; j < activePrev.length; j++) {
       const tr = activePrev[j];
       const spDist = Math.hypot(tr.cx - b.cx, tr.cy - b.cy);
+      const normScale = Math.max(0.08, (tr.size + b.size) * 0.5);
+      const maxSpatialJump = Math.max(0.14, Math.min(0.24, normScale * 1.45));
       const sizeRatio = Math.abs(tr.size - b.size) / Math.max(tr.size, b.size, 0.05);
       const sigDist = sig && tr.lastSig ? computeSignatureDistance(sig, tr.lastSig) : 0.1;
-      if (spDist <= 0.19 && sizeRatio <= 0.65 && sigDist <= 0.24) {
-        const cost = spDist * 1.4 + sigDist * 0.45 + sizeRatio * 0.15;
+      if (spDist <= maxSpatialJump && sizeRatio <= 0.72 && sigDist <= 0.25) {
+        const cost = (spDist / normScale) * 0.85 + spDist * 1.1 + sigDist * 0.8 + sizeRatio * 0.2;
         pairs.push({ faceIdx: i, trackIdx: j, cost });
       }
     }
@@ -293,7 +536,8 @@ export function matchFacesToPersistentTracks(params: {
 
 /**
  * Strict 1-to-1 global assignment between detected faces and stored StudentProfiles.
- * Guarantees two faces in the same frame NEVER map to the same profile and never swap/duplicate.
+ * Uses global optimal bipartite matching (min-cost without replacement) for up to 10 faces
+ * so adjacent students in 4–8 face scenes never swap or duplicate profiles.
  */
 export function assignFacesOneToOne(params: {
   faces: LandmarkPoint[][];
@@ -349,19 +593,19 @@ export function assignFacesOneToOne(params: {
   }
 
   if (allowAutoId) {
-    // 2. Global pairwise best-match assignment without replacement (track inertia bonus prevents flicker)
-    const candidates: {
-      faceIdx: number;
-      student: StudentProfile;
-      rawDist: number;
-      adjScore: number;
-    }[] = [];
+    // 2. Global optimal bipartite matching without replacement (track inertia bonus prevents flicker)
+    const remainingFaces: number[] = [];
+    const faceOptions = new Map<
+      number,
+      { student: StudentProfile; rawDist: number; utility: number }[]
+    >();
 
     for (let i = 0; i < faces.length; i++) {
       if (assignedFaces.has(i)) continue;
       const sig = sigs[i];
       if (!sig) continue;
       const prevTrack = trackById.get(faceTrackIds[i]);
+      const opts: { student: StudentProfile; rawDist: number; utility: number }[] = [];
 
       for (const s of students) {
         if (usedStudentIds.has(s.id)) continue;
@@ -369,26 +613,94 @@ export function assignFacesOneToOne(params: {
         if (!Number.isFinite(rawDist)) continue;
 
         const isLockedSame = prevTrack?.studentId === s.id;
-        const inertiaBonus = isLockedSame ? Math.min(0.042, 0.016 + (prevTrack.lockStreak || 0) * 0.004) : 0;
-        const adjScore = rawDist - inertiaBonus;
-
-        // Allow slightly wider threshold if already locked onto this exact spatial track
-        const maxAcceptable = isLockedSame ? 0.195 : 0.155;
+        const inertiaBonus = isLockedSame
+          ? Math.min(0.048, 0.018 + (prevTrack.lockStreak || 0) * 0.004)
+          : 0;
+        const maxAcceptable = isLockedSame ? 0.195 : 0.158;
         if (rawDist <= maxAcceptable) {
-          candidates.push({ faceIdx: i, student: s, rawDist, adjScore });
+          // Higher utility = closer biometric match + track lock bonus
+          const utility = Math.max(0.001, 0.35 - (rawDist - inertiaBonus));
+          opts.push({ student: s, rawDist, utility });
         }
+      }
+
+      if (opts.length > 0) {
+        opts.sort((a, b) => b.utility - a.utility);
+        faceOptions.set(i, opts.slice(0, 6));
+        remainingFaces.push(i);
       }
     }
 
-    candidates.sort((a, b) => a.adjScore - b.adjScore);
+    if (remainingFaces.length > 0 && remainingFaces.length <= 10) {
+      // Exact branch-and-bound optimal bipartite matching for 1–10 concurrent faces
+      let bestTotalUtility = -1;
+      let bestCount = 0;
+      let bestChoice = new Map<number, { student: StudentProfile; rawDist: number }>();
+      const curUsed = new Set<string>();
+      const curChoice = new Map<number, { student: StudentProfile; rawDist: number }>();
 
-    for (const c of candidates) {
-      if (assignedFaces.has(c.faceIdx) || usedStudentIds.has(c.student.id)) continue;
-      results[c.faceIdx].student = c.student;
-      results[c.faceIdx].identitySource = 'face';
-      results[c.faceIdx].confidenceDist = c.rawDist;
-      assignedFaces.add(c.faceIdx);
-      usedStudentIds.add(c.student.id);
+      const suffixMaxUtil = new Array<number>(remainingFaces.length + 1).fill(0);
+      for (let k = remainingFaces.length - 1; k >= 0; k--) {
+        const topOpt = faceOptions.get(remainingFaces[k])?.[0];
+        suffixMaxUtil[k] = suffixMaxUtil[k + 1] + (topOpt ? topOpt.utility : 0);
+      }
+
+      const dfs = (pos: number, count: number, totalUtil: number) => {
+        if (pos === remainingFaces.length) {
+          if (count > bestCount || (count === bestCount && totalUtil > bestTotalUtility)) {
+            bestCount = count;
+            bestTotalUtility = totalUtil;
+            bestChoice = new Map(curChoice);
+          }
+          return;
+        }
+        const remMaxCount = count + (remainingFaces.length - pos);
+        if (remMaxCount < bestCount) return;
+        if (remMaxCount === bestCount && totalUtil + suffixMaxUtil[pos] <= bestTotalUtility) return;
+
+        const faceIdx = remainingFaces[pos];
+        const opts = faceOptions.get(faceIdx) || [];
+        for (const opt of opts) {
+          if (curUsed.has(opt.student.id)) continue;
+          curUsed.add(opt.student.id);
+          curChoice.set(faceIdx, { student: opt.student, rawDist: opt.rawDist });
+          dfs(pos + 1, count + 1, totalUtil + opt.utility);
+          curChoice.delete(faceIdx);
+          curUsed.delete(opt.student.id);
+        }
+        // Also allow leaving this face unassigned if that enables better global pairing
+        dfs(pos + 1, count, totalUtil);
+      };
+
+      dfs(0, 0, 0);
+      for (const [faceIdx, chosen] of bestChoice.entries()) {
+        results[faceIdx].student = chosen.student;
+        results[faceIdx].identitySource = 'face';
+        results[faceIdx].confidenceDist = chosen.rawDist;
+        assignedFaces.add(faceIdx);
+        usedStudentIds.add(chosen.student.id);
+      }
+    } else if (remainingFaces.length > 10) {
+      const flatCandidates: {
+        faceIdx: number;
+        student: StudentProfile;
+        rawDist: number;
+        utility: number;
+      }[] = [];
+      for (const faceIdx of remainingFaces) {
+        for (const opt of faceOptions.get(faceIdx) || []) {
+          flatCandidates.push({ faceIdx, ...opt });
+        }
+      }
+      flatCandidates.sort((a, b) => b.utility - a.utility);
+      for (const c of flatCandidates) {
+        if (assignedFaces.has(c.faceIdx) || usedStudentIds.has(c.student.id)) continue;
+        results[c.faceIdx].student = c.student;
+        results[c.faceIdx].identitySource = 'face';
+        results[c.faceIdx].confidenceDist = c.rawDist;
+        assignedFaces.add(c.faceIdx);
+        usedStudentIds.add(c.student.id);
+      }
     }
 
     // 3. Strong temporal track lock continuity during brief head turns / blink / partial occlusion
@@ -404,8 +716,9 @@ export function assignFacesOneToOne(params: {
       const sig = sigs[i];
       const spDist = Math.hypot(prevTrack.cx - bounds[i].cx, prevTrack.cy - bounds[i].cy);
       const sigDist = sig && st.faceSignatures.length ? studentDistanceToSig(sig, st) : 0.14;
+      const maxJump = Math.max(0.10, prevTrack.size * 1.15);
 
-      if (spDist <= 0.11 && sigDist <= 0.24) {
+      if (spDist <= maxJump && sigDist <= 0.24) {
         results[i].student = st;
         results[i].identitySource = 'face';
         results[i].confidenceDist = sigDist;
@@ -782,6 +1095,10 @@ export function scoreFaceMetrics(params: {
   yawnActive?: boolean;
   headDownHoldMs?: number;
   headDownActive?: boolean;
+  lookAwayHoldMs?: number;
+  lookAwayActive?: boolean;
+  yawDegOverride?: number;
+  pitchDegOverride?: number;
   studyObjectsInFrame?: string[];
 }): LiveFaceMetrics {
   const {
@@ -807,6 +1124,10 @@ export function scoreFaceMetrics(params: {
     yawnActive = false,
     headDownHoldMs = 0,
     headDownActive = false,
+    lookAwayHoldMs = 0,
+    lookAwayActive = false,
+    yawDegOverride,
+    pitchDegOverride,
     studyObjectsInFrame = [],
   } = params;
 
@@ -814,23 +1135,18 @@ export function scoreFaceMetrics(params: {
   const earRight = computeEar(pts, RIGHT_EYE);
   const earAvg = Number(((earLeft + earRight) / 2).toFixed(3));
   const mar = Number(computeMar(pts).toFixed(3));
-  const { yaw, pitch, roll } = computeHeadPose(pts);
+  const rawPose = computeHeadPose(pts);
+  const yaw = yawDegOverride !== undefined ? Number(yawDegOverride.toFixed(1)) : rawPose.yaw;
+  const pitch = pitchDegOverride !== undefined ? Number(pitchDegOverride.toFixed(1)) : rawPose.pitch;
+  const roll = rawPose.roll;
   const { gazeH, gazeV } = computeGaze(pts);
   const distanceCm = computeDistanceCm(pts, frameW);
 
   const hasStudyFocusBoost = studyObjectsInFrame.length > 0;
-  const sensMult = [1.05, 0.84, 0.68, 0.54][sensitivity] ?? 0.84;
   const baseline = student?.habitBaseline;
-  const yawLimit =
-    (baseline?.thrLookYaw ?? 22) *
-    (context === 'group_work' ? 1.55 : 1) *
-    (hasStudyFocusBoost ? 1.2 : 1) *
-    sensMult;
-  const pitchLimit =
-    (baseline?.thrLookPitch ?? 18) *
-    (context === 'note_taking' ? 1.4 : 1) *
-    (hasStudyFocusBoost ? 1.35 : 1) *
-    sensMult;
+  const baseThr = resolveHeadPoseThresholds({ baseline, sensitivity, context });
+  const yawLimit = Number((baseThr.yawLimit * (hasStudyFocusBoost ? 1.12 : 1)).toFixed(1));
+  const lookUpPitchLimit = Number((baseThr.lookUpPitchLimit * (hasStudyFocusBoost ? 1.15 : 1)).toFixed(1));
   const gazeHLimit = (baseline?.thrGazeH ?? 0.25) * 1.15 * (hasStudyFocusBoost ? 1.35 : 1);
   const earMin = (baseline?.usualEar ?? 0.27) * 0.78;
 
@@ -840,15 +1156,23 @@ export function scoreFaceMetrics(params: {
 
   const isAllowedContext = context === 'exercise' || context === 'note_taking' || context === 'group_work';
   const effectiveHeadDownActive = !isAllowedContext && (headDownActive || headDownHoldMs >= HEAD_DOWN_HOLD_TARGET_MS);
+  const isTurnedAwayAngle = Math.abs(yaw) > yawLimit || pitch < -lookUpPitchLimit;
 
   if (yawnActive || yawnHoldMs >= YAWN_HOLD_TARGET_MS) {
     penalty += 22;
     alertCode = 'YAWN';
-    alertMessage = 'Ngáp rộng (>= 0.5s) — ghi nhận 1 lần mất tập trung.';
+    alertMessage = 'Ngáp rộng (>= 7 giây) — ghi nhận 1 lần mất tập trung.';
   } else if (effectiveHeadDownActive) {
     penalty += 26;
     alertCode = 'HEAD_DOWN';
-    alertMessage = 'Cúi đầu quá 3 phút (khi giảng bài/hỏi đáp) — ghi nhận 1 lần mất tập trung.';
+    alertMessage = `Cúi đầu quá 3 phút (>= ${baseThr.headDownPitchLimit}°) — ghi nhận 1 lần mất tập trung.`;
+  } else if (lookAwayActive || lookAwayHoldMs >= LOOK_AWAY_HOLD_TARGET_MS || isTurnedAwayAngle) {
+    penalty += 24;
+    alertCode = 'LOOK_AWAY';
+    alertMessage =
+      lookAwayHoldMs >= LOOK_AWAY_HOLD_TARGET_MS || lookAwayActive
+        ? `Quay mặt đi hướng khác quá 45 giây (> ${yawLimit}°) — mất tập trung.`
+        : `Đầu quay lệch rõ rệt (> ${yawLimit}° / ngửa > ${lookUpPitchLimit}°).`;
   } else if (earAvg < earMin) {
     penalty += 32;
     alertCode = 'DROWSY';
@@ -857,10 +1181,6 @@ export function scoreFaceMetrics(params: {
     penalty += 22;
     alertCode = 'PERCLOS_HIGH';
     alertMessage = 'Tỉ lệ khép mí (PERCLOS) cao — cần nghỉ mắt.';
-  } else if (Math.abs(yaw) > yawLimit || pitch < -pitchLimit * 0.9) {
-    penalty += 24;
-    alertCode = 'LOOK_AWAY';
-    alertMessage = 'Đầu quay lệch khỏi vùng học tập.';
   } else if (Math.abs(gazeH) > gazeHLimit) {
     penalty += 14;
     alertCode = 'VISUAL_DRIFT';
@@ -868,7 +1188,7 @@ export function scoreFaceMetrics(params: {
   }
 
   const studyBonus = hasStudyFocusBoost && !alertCode ? 4 : 0;
-  const sei = Math.max(12, Math.min(99, Math.round(94 - penalty - Math.abs(yaw) * 0.18 + studyBonus)));
+  const sei = Math.max(12, Math.min(99, Math.round(94 - penalty - Math.abs(yaw) * 0.12 + studyBonus)));
   if (!alertCode && baseline?.ready && sei < baseline.ciLow - 6) {
     alertCode = 'LOW_VS_PERSONAL';
     alertMessage = `Thấp hơn thói quen cá nhân (mốc ${baseline.meanSei}).`;
@@ -919,10 +1239,11 @@ export function scoreFaceMetrics(params: {
     alertCode,
     alertMessage,
     personalSeiMean: baseline?.ready ? baseline.meanSei : null,
-    contextPenalty: context === 'lecture' && Math.abs(pitch) > 22 ? 8 : 0,
+    contextPenalty: context === 'lecture' && pitch > baseThr.headDownPitchLimit * 0.75 ? 8 : 0,
     distractionStreak,
     sessionDistractions,
     headDownHoldMs,
+    lookAwayHoldMs,
   };
 }
 
@@ -940,11 +1261,12 @@ export function drawFaceOverlay(
     showNumbersOnFrame: boolean;
     activeFaceIdx: number;
     mirrored: boolean;
+    smoothedBounds?: { minX: number; minY: number; maxX: number; maxY: number }[];
   }
 ): void {
   ctx.clearRect(0, 0, width, height);
 
-  // 1. Draw YOLO / Hybrid detected objects layer (study = emerald, decor/household/unused = slate-cyan, distractor = amber/rose)
+  // 1. Draw YOLO / Hybrid detected objects layer (study = emerald, decor/household/unused = slate-cyan, uncertain = indigo, distractor = amber/rose)
   if (opts.showObjects && detectedObjects.length > 0) {
     detectedObjects.forEach((obj) => {
       const bx = obj.bbox.x * width;
@@ -953,42 +1275,67 @@ export function drawFaceOverlay(
       const bh = obj.bbox.height * height;
 
       const isTriggered = Boolean(obj.triggeredDistraction);
+      const isUncertainDevice =
+        !obj.isDistractor &&
+        (obj.category === 'unknown electronic device' ||
+          obj.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE' ||
+          obj.classificationStatus === 'INSUFFICIENT_EVIDENCE');
       const isNeutralSafe =
         !obj.isDistractor &&
+        !isUncertainDevice &&
         (obj.objectRole === 'decor' ||
           obj.objectRole === 'household' ||
           obj.usageStatus === 'unused_background');
 
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
       ctx.strokeStyle = !obj.isDistractor
-        ? isNeutralSafe
-          ? 'rgba(14, 165, 233, 0.86)'
-          : 'rgba(16, 185, 129, 0.92)'
+        ? isUncertainDevice
+          ? 'rgba(99, 102, 241, 0.88)'
+          : isNeutralSafe
+            ? 'rgba(14, 165, 233, 0.86)'
+            : 'rgba(16, 185, 129, 0.92)'
         : isTriggered || obj.isPhone
           ? 'rgba(225, 29, 72, 0.95)'
           : 'rgba(217, 119, 6, 0.94)';
       ctx.lineWidth = obj.isDistractor ? (isTriggered ? 3 : 2.5) : 2;
-      ctx.strokeRect(bx, by, bw, bh);
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 8);
+      ctx.stroke();
+      ctx.restore();
 
       const pct = Math.round(obj.confidence * 100);
       const targetMs = obj.holdTargetMs || DISTRACTOR_OBJECT_HOLD_TARGET_MS;
       const holdSec = ((obj.holdMs || 0) / 1000).toFixed(1);
       const targetSec = (targetMs / 1000).toFixed(1);
-      const safeTag =
-        obj.objectRole === 'decor'
+      const zoneTag =
+        obj.interactionZone === 'hand'
+          ? 'Trên tay'
+          : obj.interactionZone === 'face'
+            ? 'Vùng mặt'
+            : obj.interactionZone === 'desk'
+              ? 'Trên bàn'
+              : '';
+      const safeTag = isUncertainDevice
+        ? 'Chưa đủ chứng cứ · Không cảnh báo'
+        : obj.objectRole === 'decor'
           ? 'Trang trí · An toàn'
           : obj.objectRole === 'household'
             ? 'Gia dụng · An toàn'
             : obj.usageStatus === 'unused_background'
               ? 'Nền · Chưa dùng'
-              : 'Học tập · Tập trung';
+              : zoneTag
+                ? `Học tập · ${zoneTag}`
+                : 'Học tập · Tập trung';
 
       const label = !obj.isDistractor
-        ? `${isNeutralSafe ? '🏠' : '✓'} ${obj.labelVi} ${pct}% (${safeTag})`
+        ? `${isUncertainDevice ? '🔍' : isNeutralSafe ? '🏠' : '✓'} ${obj.labelVi} ${pct}% (${safeTag})`
         : isTriggered
           ? `⚠ ${obj.labelVi} · MẤT TẬP TRUNG (+1)`
           : obj.holdMs && obj.holdMs > 0
-            ? `⚠ ${obj.labelVi} · ${holdSec}s/${targetSec}s`
-            : `⚠ ${obj.labelVi} ${pct}%`;
+            ? `⚠ ${obj.labelVi}${zoneTag ? ` · ${zoneTag}` : ''} · ${holdSec}s/${targetSec}s`
+            : `⚠ ${obj.labelVi} ${pct}%${zoneTag ? ` · ${zoneTag}` : ''}`;
 
       ctx.save();
       if (opts.mirrored) {
@@ -1002,9 +1349,11 @@ export function drawFaceOverlay(
         : Math.max(6, Math.min(width - tw - 18, bx));
       const ly = Math.max(6, by - 22);
       ctx.fillStyle = !obj.isDistractor
-        ? isNeutralSafe
-          ? 'rgba(2, 132, 199, 0.88)'
-          : 'rgba(5, 150, 105, 0.90)'
+        ? isUncertainDevice
+          ? 'rgba(79, 70, 229, 0.90)'
+          : isNeutralSafe
+            ? 'rgba(2, 132, 199, 0.88)'
+            : 'rgba(5, 150, 105, 0.90)'
         : isTriggered || obj.isPhone
           ? 'rgba(190, 18, 60, 0.94)'
           : 'rgba(180, 83, 9, 0.92)';
@@ -1022,6 +1371,8 @@ export function drawFaceOverlay(
     (o) =>
       !o.isDistractor &&
       o.category !== 'person' &&
+      o.category !== 'unknown electronic device' &&
+      o.fineGrainedClass !== 'UNKNOWN_ELECTRONIC_DEVICE' &&
       o.objectRole !== 'decor' &&
       o.objectRole !== 'household' &&
       o.usageStatus !== 'unused_background'
@@ -1089,68 +1440,91 @@ export function drawFaceOverlay(
     ctx.restore();
   }
 
-  // 2. Draw Face Landmarks + strict 1-to-1 identity badges
+  // 2. Draw Face Landmarks + strict 1-to-1 non-overlapping identity badges (optimized for 4–8 faces)
+  const placedLabelRects: { x: number; y: number; w: number; h: number }[] = [];
+  const meshStep = faces.length >= 4 ? 3 : 2;
+
   faces.forEach((pts, idx) => {
     const m = metricsList[idx];
     const isMeasured = idx === opts.activeFaceIdx;
 
     if (pts.length >= 455) {
-      ctx.beginPath();
-      ctx.strokeStyle = isMeasured ? 'rgba(52, 211, 153, 0.95)' : 'rgba(99, 102, 241, 0.90)';
-      ctx.lineWidth = isMeasured ? 2.5 : 2;
-      FACE_OVAL.forEach((pIdx, step) => {
-        const p = pts[pIdx];
-        if (!p) return;
-        const x = p.x * width;
-        const y = p.y * height;
-        if (step === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
+      const ovalPts = FACE_OVAL.slice(0, -1)
+        .map((pIdx) => pts[pIdx])
+        .filter((p): p is LandmarkPoint => Boolean(p));
+      if (ovalPts.length >= 12) {
+        const last = ovalPts[ovalPts.length - 1];
+        const first = ovalPts[0];
+        ctx.save();
+        ctx.beginPath();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = isMeasured ? 'rgba(52, 211, 153, 0.95)' : 'rgba(99, 102, 241, 0.90)';
+        ctx.lineWidth = isMeasured ? 2.5 : faces.length >= 5 ? 1.6 : 2;
+        ctx.moveTo(((last.x + first.x) * 0.5) * width, ((last.y + first.y) * 0.5) * height);
+        for (let i = 0; i < ovalPts.length; i += 1) {
+          const curr = ovalPts[i];
+          const next = ovalPts[(i + 1) % ovalPts.length];
+          const midX = ((curr.x + next.x) * 0.5) * width;
+          const midY = ((curr.y + next.y) * 0.5) * height;
+          ctx.quadraticCurveTo(curr.x * width, curr.y * height, midX, midY);
+        }
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     ctx.fillStyle = 'rgba(96, 165, 250, 0.85)';
     ctx.beginPath();
-    for (let i = 0; i < Math.min(468, pts.length); i += 2) {
+    const dotR = faces.length >= 5 ? 1.4 : 1.8;
+    for (let i = 0; i < Math.min(468, pts.length); i += meshStep) {
       const x = pts[i].x * width;
       const y = pts[i].y * height;
-      ctx.moveTo(x + 1.8, y);
-      ctx.arc(x, y, 1.8, 0, Math.PI * 2);
+      ctx.moveTo(x + dotR, y);
+      ctx.arc(x, y, dotR, 0, Math.PI * 2);
     }
     ctx.fill();
 
     ctx.save();
     ctx.fillStyle = 'rgba(74, 222, 128, 1)';
     ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.5;
-    ctx.shadowColor = 'rgba(34, 197, 94, 0.9)';
-    ctx.shadowBlur = 8;
+    ctx.lineWidth = faces.length >= 5 ? 1.1 : 1.5;
+    if (faces.length <= 4) {
+      ctx.shadowColor = 'rgba(34, 197, 94, 0.9)';
+      ctx.shadowBlur = 8;
+    }
     ctx.beginPath();
+    const eyeR = faces.length >= 5 ? 3.2 : 4.5;
+    const mouthR = faces.length >= 5 ? 2.9 : 4;
     for (let i = 0; i < EYE_RING_INDICES.length; i++) {
       const p = pts[EYE_RING_INDICES[i]];
       if (!p) continue;
-      ctx.moveTo(p.x * width + 4.5, p.y * height);
-      ctx.arc(p.x * width, p.y * height, 4.5, 0, Math.PI * 2);
+      ctx.moveTo(p.x * width + eyeR, p.y * height);
+      ctx.arc(p.x * width, p.y * height, eyeR, 0, Math.PI * 2);
     }
     for (let i = 0; i < MOUTH_RING_INDICES.length; i++) {
       const p = pts[MOUTH_RING_INDICES[i]];
       if (!p) continue;
-      ctx.moveTo(p.x * width + 4, p.y * height);
-      ctx.arc(p.x * width, p.y * height, 4, 0, Math.PI * 2);
+      ctx.moveTo(p.x * width + mouthR, p.y * height);
+      ctx.arc(p.x * width, p.y * height, mouthR, 0, Math.PI * 2);
     }
     ctx.fill();
     ctx.stroke();
     ctx.restore();
 
-    let minX = 1;
-    let minY = 1;
-    let maxX = 0;
-    let maxY = 0;
-    for (const p of pts) {
-      if (p.x < minX) minX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y > maxY) maxY = p.y;
+    const overrideB = opts.smoothedBounds?.[idx];
+    let minX = overrideB?.minX ?? 1;
+    let minY = overrideB?.minY ?? 1;
+    let maxX = overrideB?.maxX ?? 0;
+    let maxY = overrideB?.maxY ?? 0;
+    if (!overrideB) {
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
     }
     const bx = minX * width;
     const by = minY * height;
@@ -1158,9 +1532,14 @@ export function drawFaceOverlay(
     const bh = (maxY - minY) * height;
 
     if (opts.showBox) {
+      ctx.save();
+      ctx.lineJoin = 'round';
       ctx.strokeStyle = 'rgba(250, 204, 21, 0.9)';
       ctx.lineWidth = 2;
-      ctx.strokeRect(bx, by, bw, bh);
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 8);
+      ctx.stroke();
+      ctx.restore();
     }
 
     if (opts.showPersonBox) {
@@ -1168,9 +1547,14 @@ export function drawFaceOverlay(
       const py = Math.max(4, by - bh * 0.15);
       const pw = Math.min(width - px - 4, bw * 1.7);
       const ph = Math.min(height - py - 4, bh * 2.1);
+      ctx.save();
+      ctx.lineJoin = 'round';
       ctx.strokeStyle = 'rgba(52, 211, 153, 0.8)';
       ctx.lineWidth = 2;
-      ctx.strokeRect(px, py, pw, ph);
+      ctx.beginPath();
+      ctx.roundRect(px, py, pw, ph, 10);
+      ctx.stroke();
+      ctx.restore();
     }
 
     if (m) {
@@ -1191,19 +1575,49 @@ export function drawFaceOverlay(
           : m.alertCode === 'HEAD_DOWN'
             ? ' · CÚI ĐẦU >3 PHÚT!'
             : '';
-      const label = `${m.studentName} · SEI ${m.sei} (${m.distractionStreak}/5)${yawnTag}${headDownTag}`;
-      ctx.font = '600 12px "DM Sans", sans-serif';
+      const lookAwayTag =
+        (m.lookAwayHoldMs || 0) >= 800 && (m.lookAwayHoldMs || 0) < LOOK_AWAY_HOLD_TARGET_MS
+          ? ` · Quay mặt ${Math.round((m.lookAwayHoldMs || 0) / 1000)}s/45s`
+          : '';
+      const label = `${m.studentName} · SEI ${m.sei} (${m.distractionStreak}/5)${yawnTag}${headDownTag}${lookAwayTag}`;
+      ctx.font = faces.length >= 5 ? '600 11px "DM Sans", sans-serif' : '600 12px "DM Sans", sans-serif';
       const tw = ctx.measureText(label).width;
+      const boxW = tw + 14;
+      const boxH = 22;
       const labelX = opts.mirrored
-        ? Math.max(6, Math.min(width - tw - 20, width - (bx + bw)))
-        : Math.max(6, Math.min(width - tw - 20, bx));
-      const labelY = Math.max(6, by - 26);
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+        ? Math.max(6, Math.min(width - boxW - 6, width - (bx + bw)))
+        : Math.max(6, Math.min(width - boxW - 6, bx));
+
+      // Multi-face non-overlapping label slot solver (above -> below chin -> staggered offsets)
+      const candidateYs = [
+        Math.max(6, by - 26),
+        Math.min(height - boxH - 42, by + bh + 6),
+        Math.max(6, by - 52),
+        Math.min(height - boxH - 42, by + bh + 32),
+        Math.max(6, by - 78),
+      ];
+      let chosenY = candidateYs[0];
+      for (const cy of candidateYs) {
+        const collides = placedLabelRects.some(
+          (r) =>
+            labelX < r.x + r.w + 4 &&
+            labelX + boxW + 4 > r.x &&
+            cy < r.y + r.h + 4 &&
+            cy + boxH + 4 > r.y
+        );
+        if (!collides) {
+          chosenY = cy;
+          break;
+        }
+      }
+      placedLabelRects.push({ x: labelX, y: chosenY, w: boxW, h: boxH });
+
+      ctx.fillStyle = isMeasured ? 'rgba(15, 23, 42, 0.90)' : 'rgba(15, 23, 42, 0.80)';
       ctx.beginPath();
-      ctx.roundRect(labelX, labelY, tw + 14, 22, 6);
+      ctx.roundRect(labelX, chosenY, boxW, boxH, 6);
       ctx.fill();
       ctx.fillStyle = m.alertCode ? '#fbbf24' : '#34d399';
-      ctx.fillText(label, labelX + 7, labelY + 15);
+      ctx.fillText(label, labelX + 7, chosenY + 15);
       ctx.restore();
     }
   });
@@ -1245,13 +1659,25 @@ export function generateSimulatedFace(
   _student: StudentProfile | null,
   forceHeadDown = false
 ): LandmarkPoint[] {
-  const cx = faceIndex === 0 ? 0.5 : faceIndex === 1 ? 0.24 : 0.76;
-  const cy = 0.48;
+  const simLayout: { cx: number; cy: number; scale: number }[] = [
+    { cx: 0.5, cy: 0.48, scale: 1.0 },
+    { cx: 0.22, cy: 0.48, scale: 0.94 },
+    { cx: 0.78, cy: 0.48, scale: 0.94 },
+    { cx: 0.36, cy: 0.28, scale: 0.78 },
+    { cx: 0.64, cy: 0.28, scale: 0.78 },
+    { cx: 0.16, cy: 0.28, scale: 0.76 },
+    { cx: 0.84, cy: 0.28, scale: 0.76 },
+    { cx: 0.5, cy: 0.26, scale: 0.75 },
+  ];
+  const slot = simLayout[faceIndex % simLayout.length];
+  const cx = slot.cx;
+  const cy = slot.cy;
+  const sc = slot.scale;
   // Distinct facial bone proportions per simulated face so each has a unique embedding
-  const rx = 0.115 + faceIndex * 0.018;
-  const ry = 0.175 + (faceIndex % 2 === 0 ? 0.022 : -0.014);
-  const eyeSpread = 0.042 + faceIndex * 0.008;
-  const noseOffset = 0.008 + faceIndex * 0.012;
+  const rx = (0.105 + (faceIndex % 4) * 0.012) * sc;
+  const ry = (0.165 + (faceIndex % 2 === 0 ? 0.018 : -0.012)) * sc;
+  const eyeSpread = (0.040 + (faceIndex % 4) * 0.006) * sc;
+  const noseOffset = (0.007 + (faceIndex % 5) * 0.009) * sc;
   const swayX = Math.sin(tSec * 0.9 + faceIndex * 2) * 0.012;
   const swayY = Math.cos(tSec * 0.7 + faceIndex) * 0.008;
   const blink = Math.sin(tSec * 2.2 + faceIndex * 1.3) > 0.92;
@@ -1274,10 +1700,12 @@ export function generateSimulatedFace(
     };
   });
 
-  pts[10] = { x: cx + swayX, y: cy + swayY - ry, z: 0.01 };
-  pts[152] = { x: cx + swayX, y: cy + swayY + ry, z: 0.02 };
-  pts[234] = { x: cx + swayX - rx, y: cy + swayY, z: 0.04 };
-  pts[454] = { x: cx + swayX + rx, y: cy + swayY, z: 0.04 };
+  const isForcedHeadDown = forceHeadDown && faceIndex === 0;
+  pts[10] = { x: cx + swayX, y: cy + swayY - ry, z: isForcedHeadDown ? -0.095 : 0.01 };
+  pts[152] = { x: cx + swayX, y: cy + swayY + ry, z: isForcedHeadDown ? 0.115 : 0.02 };
+  const simLookTurn = faceIndex % 2 === 1 && Math.sin(tSec * 0.65) > 0.72;
+  pts[234] = { x: cx + swayX - rx, y: cy + swayY, z: simLookTurn ? -0.015 : 0.04 };
+  pts[454] = { x: cx + swayX + rx, y: cy + swayY, z: simLookTurn ? 0.095 : 0.04 };
   pts[50] = { x: cx + swayX - rx * 0.65, y: cy + swayY + 0.02, z: -0.02 };
   pts[280] = { x: cx + swayX + rx * 0.65, y: cy + swayY + 0.02, z: -0.02 };
   pts[93] = { x: cx + swayX - rx * 0.85, y: cy + swayY + 0.05, z: 0.02 };
@@ -1287,9 +1715,9 @@ export function generateSimulatedFace(
 
   pts[168] = { x: cx + swayX, y: cy + swayY - 0.045, z: -0.03 };
   pts[6] = { x: cx + swayX, y: cy + swayY - 0.02, z: -0.04 };
-  const headDownShift = forceHeadDown && faceIndex === 0 ? 0.105 : 0;
+  const headDownShift = isForcedHeadDown ? 0.125 : 0;
   pts[1] = {
-    x: cx + swayX + (faceIndex % 2 === 1 && Math.sin(tSec * 0.65) > 0.72 ? 0.055 : 0),
+    x: cx + swayX + (simLookTurn ? 0.068 : 0),
     y: cy + swayY + noseOffset + headDownShift,
     z: -0.06,
   };
@@ -1303,16 +1731,16 @@ export function generateSimulatedFace(
   pts[334] = { x: cx + swayX + eyeSpread, y: cy + swayY - 0.072 - faceIndex * 0.005, z: -0.01 };
 
   const eyeOpen = blink ? 0.004 : 0.016;
-  const setEye = (ex: number, ey: number, ids: number[]) => {
-    pts[ids[0]] = { x: ex - 0.022, y: ey, z: -0.01 };
-    pts[ids[3]] = { x: ex + 0.022, y: ey, z: -0.01 };
-    pts[ids[1]] = { x: ex - 0.007, y: ey - eyeOpen, z: -0.01 };
-    pts[ids[2]] = { x: ex + 0.007, y: ey - eyeOpen, z: -0.01 };
-    pts[ids[4]] = { x: ex + 0.007, y: ey + eyeOpen, z: -0.01 };
-    pts[ids[5]] = { x: ex - 0.007, y: ey + eyeOpen, z: -0.01 };
+  const setEye = (ex: number, ey: number, ids: number[], eyeZ = -0.01) => {
+    pts[ids[0]] = { x: ex - 0.022, y: ey, z: eyeZ };
+    pts[ids[3]] = { x: ex + 0.022, y: ey, z: eyeZ };
+    pts[ids[1]] = { x: ex - 0.007, y: ey - eyeOpen, z: eyeZ };
+    pts[ids[2]] = { x: ex + 0.007, y: ey - eyeOpen, z: eyeZ };
+    pts[ids[4]] = { x: ex + 0.007, y: ey + eyeOpen, z: eyeZ };
+    pts[ids[5]] = { x: ex - 0.007, y: ey + eyeOpen, z: eyeZ };
   };
-  setEye(cx + swayX - eyeSpread, cy + swayY - 0.035, LEFT_EYE);
-  setEye(cx + swayX + eyeSpread, cy + swayY - 0.035, RIGHT_EYE);
+  setEye(cx + swayX - eyeSpread, cy + swayY - 0.035, LEFT_EYE, simLookTurn ? -0.045 : -0.01);
+  setEye(cx + swayX + eyeSpread, cy + swayY - 0.035, RIGHT_EYE, simLookTurn ? 0.025 : -0.01);
 
   pts[159] = pts[LEFT_EYE[1]];
   pts[145] = pts[LEFT_EYE[5]];
