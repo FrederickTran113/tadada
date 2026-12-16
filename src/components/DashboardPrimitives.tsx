@@ -1,3 +1,12 @@
+/**
+ * TỆP: src/components/DashboardPrimitives.tsx
+ * VAI TRÒ: Bộ thành phần UI dùng chung cho toàn bộ bảng điều khiển (KPI, tiêu đề mục, trạng thái đồng bộ, thông báo, modal và skeleton).
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Bảng tông màu & thẻ chỉ số KpiCard
+ *   - PHẦN 2: Tiêu đề SectionHeader & khung trống EmptyState
+ *   - PHẦN 3: Huy hiệu đồng bộ OnlineSyncBadge & thanh thông báo StatusToastBanner
+ *   - PHẦN 4: Vỏ hộp thoại ModalShell & khung chờ tải SkeletonView
+ */
 import type { ReactNode } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
@@ -10,6 +19,7 @@ import {
 } from 'lucide-react';
 import { GlassCard } from './GlassTouch';
 
+// PHẦN 1: Bảng tông màu & thẻ chỉ số KpiCard
 export type KpiTone = 'primary' | 'cyan' | 'purple' | 'success' | 'warning' | 'danger' | 'neutral';
 
 const TONE_ACCENTS: Record<KpiTone, { iconBg: string; iconText: string; valueText: string }> = {
@@ -106,6 +116,7 @@ export function KpiCard({
   );
 }
 
+// PHẦN 2: Tiêu đề SectionHeader & khung trống EmptyState
 export function SectionHeader({
   eyebrow,
   title,
@@ -172,6 +183,7 @@ export function EmptyState({
   );
 }
 
+// PHẦN 3: Huy hiệu đồng bộ OnlineSyncBadge & thanh thông báo StatusToastBanner
 export function OnlineSyncBadge({
   online,
   snapshotsSynced,
@@ -288,6 +300,7 @@ export function StatusToastBanner({
   );
 }
 
+// PHẦN 4: Vỏ hộp thoại ModalShell & khung chờ tải SkeletonView
 export function ModalShell({
   open,
   onClose,

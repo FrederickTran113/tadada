@@ -6,7 +6,7 @@
 3. **Atomic Invite Acceptance**: Accepting a pending Gmail invitation in `/teacherInvites/{inviteId}` MUST atomically update `status -> 'active'`, `teacherUid -> request.auth.uid` AND create `/users/{ownerUid}/members/{request.auth.uid}` (`role: 'teacher'`) in the same `writeBatch`, verified via `existsAfter` and `getAfter`.
 4. **Tiered Identity Separation**: Only the Storage Owner (`request.auth.uid == userId`) can update `settings`, invite or revoke teachers, or delete `students`/`sessions`/`alerts`/`objects`. Teachers (`role == 'teacher'`) can read shared Storage and collaborate on classroom records (`students`, `sessions`, `alerts`, `analyses`, `objects`, `classContext`, `activity`) without modifying owner `settings` or membership.
 5. **Immutable Ownership & Timestamps**: `ownerId` and `createdAt` can never change after creation; `createdAt` and `updatedAt` MUST equal `request.time`.
-6. **Bounded Arrays & Strings**: Every string enforces `.size()` limits and every array enforces bounded `.size()` limits to prevent resource poisoning.
+6. **Bounded Arrays & Strings**: Every string enforces `.size()` limits (including optional `phoneNumber` <= 24 chars matching `^[+0-9().\s-]{0,24}$`) and every array enforces bounded `.size()` limits to prevent resource poisoning.
 7. **Zero Blanket Reads / Query Trust**: Every `read` (`get` and `list`) checks `resource.data.ownerId == userId` (or `ownerUid`/`invitedEmail == request.auth.token.email.lower()` for invites) plus verified email.
 
 ## 2. "Dirty Dozen" Attack Payloads (All Must Return `PERMISSION_DENIED`)

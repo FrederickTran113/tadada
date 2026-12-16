@@ -1,3 +1,15 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/firebaseClient.ts
+ * VAI TRÒ: Khởi tạo Firebase App, Firestore có bộ nhớ đệm ngoại tuyến, xác thực Google
+ *          và theo dõi trạng thái đồng bộ mạng
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khởi tạo ứng dụng Firebase, Firestore cục bộ & Google Auth Provider
+ *   - PHẦN 2: Chuẩn hóa thông tin lỗi Firestore & kiểm tra kết nối máy chủ
+ *   - PHẦN 3: Đăng nhập/đăng xuất Google & theo dõi trạng thái đồng bộ trực tuyến
+ * ============================================================================
+ */
+
 import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
@@ -18,8 +30,13 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+// ============================================================================
+// PHẦN 1: KHỞI TẠO ỨNG DỤNG FIREBASE, FIRESTORE CỤC BỘ & GOOGLE AUTH PROVIDER
+// ============================================================================
+
 const app = initializeApp(firebaseConfig);
 
+/** Khởi tạo Firestore kèm bộ đệm ngoại tuyến đa tab (fallback về getFirestore nếu đã khởi tạo) */
 function createPersistentFirestore(): Firestore {
   try {
     return initializeFirestore(
@@ -41,6 +58,11 @@ export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+// ============================================================================
+// PHẦN 2: CHUẨN HÓA THÔNG TIN LỖI FIRESTORE & KIỂM TRA KẾT NỐI MÁY CHỦ
+// ============================================================================
+
+/** Loại thao tác CRUD phát sinh lỗi Firestore */
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -50,6 +72,7 @@ export enum OperationType {
   WRITE = 'write',
 }
 
+/** Cấu trúc chi tiết lỗi Firestore phục vụ chẩn đoán quyền truy cập */
 export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
@@ -67,6 +90,7 @@ export interface FirestoreErrorInfo {
   };
 }
 
+/** Ghi log lỗi kèm ngữ cảnh xác thực người dùng và ném ngoại lệ có cấu trúc */
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -105,20 +129,28 @@ async function testConnection(): Promise<void> {
 
 void testConnection();
 
+// ============================================================================
+// PHẦN 3: ĐĂNG NHẬP/ĐĂNG XUẤT GOOGLE & THEO DÕI TRẠNG THÁI ĐỒNG BỘ TRỰC TUYẾN
+// ============================================================================
+
+/** Mở popup đăng nhập tài khoản Google qua Firebase Auth */
 export async function signInWithGoogle(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
 }
 
+/** Đăng xuất tài khoản Google hiện tại */
 export async function signOutGoogle(): Promise<void> {
   await signOut(auth);
 }
 
+/** Trạng thái kết nối mạng và đồng bộ snapshot Firestore */
 export interface NetworkSyncState {
   online: boolean;
   snapshotsSynced: boolean;
 }
 
+/** Đăng ký lắng nghe trạng thái mạng trình duyệt và sự kiện đồng bộ xong của Firestore */
 export function subscribeNetworkAndSyncStatus(
   onUpdate: (state: NetworkSyncState) => void
 ): () => void {

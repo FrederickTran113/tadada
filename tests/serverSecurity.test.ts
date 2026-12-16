@@ -1,3 +1,11 @@
+// ============================================================================
+// KIỂM THỬ BẢO MẬT MÁY CHỦ (SERVER SECURITY TESTS)
+// Gồm các phần:
+//   PHẦN 1: Kiểm thử chống SSRF cho endpoint kiểm tra Public Link
+//   PHẦN 2: Kiểm thử tách Bearer JWT token từ header Authorization
+//   PHẦN 3: Kiểm thử giới hạn tần suất request theo cửa sổ trượt
+// ============================================================================
+
 import { describe, expect, it } from 'vitest';
 import {
   createRateLimiter,
@@ -6,8 +14,9 @@ import {
   validatePublicCheckUrl,
 } from '../server/security';
 
-describe('Server security guards (SSRF, Bearer auth parser, rate limiter)', () => {
-  it('blocks private/loopback/metadata IPs and arbitrary external domains on public-link check', () => {
+describe('Kiểm tra lớp bảo mật máy chủ (SSRF, tách Bearer token, giới hạn tần suất)', () => {
+  // PHẦN 1: Kiểm thử chặn IP nội bộ, loopback, metadata và tên miền lạ
+  it('chặn IP nội bộ/loopback/metadata và tên miền ngoài không hợp lệ khi kiểm tra Public Link', () => {
     expect(isPrivateOrReservedIp('127.0.0.1')).toBe(true);
     expect(isPrivateOrReservedIp('169.254.169.254')).toBe(true);
     expect(isPrivateOrReservedIp('192.168.1.10')).toBe(true);
@@ -26,13 +35,15 @@ describe('Server security guards (SSRF, Bearer auth parser, rate limiter)', () =
     expect(allowedRunApp.valid).toBe(true);
   });
 
-  it('extracts well-formed JWT Bearer tokens strictly', () => {
+  // PHẦN 2: Kiểm thử bóc tách chuỗi JWT Bearer chuẩn xác
+  it('bóc tách đúng định dạng JWT Bearer token từ header', () => {
     expect(extractBearerToken(undefined)).toBeNull();
     expect(extractBearerToken('Bearer invalidtoken')).toBeNull();
     expect(extractBearerToken('Bearer aaa.bbb.ccc')).toBe('aaa.bbb.ccc');
   });
 
-  it('enforces per-key sliding-window rate limits cleanly', () => {
+  // PHẦN 3: Kiểm thử giới hạn request độc lập theo từng khóa
+  it('áp dụng đúng ngưỡng giới hạn request cho từng IP/khóa độc lập', () => {
     const limiter = createRateLimiter(2, 1000);
     expect(limiter.consume('ip-1').allowed).toBe(true);
     expect(limiter.consume('ip-1').allowed).toBe(true);

@@ -1,3 +1,17 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/objectLabels.ts
+ * VAI TRÒ: Từ điển ánh xạ nhãn vật thể (COCO / ImageNet -> Tiếng Việt), phân nhóm
+ *          vai trò học tập/trang trí/gây nhiễu và bộ hợp nhất kết quả đa mô hình
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Từ điển nhãn COCO & ImageNet mở rộng sang tiếng Việt
+ *   - PHẦN 2: Phân nhóm vai trò vật thể (Học tập / Đa năng / Trang trí / Gia dụng / Gây nhiễu)
+ *   - PHẦN 3: Tập từ khóa nhận diện nhanh cho Bút, Máy tính, Điện thoại, Rubik
+ *   - PHẦN 4: Các hàm truy xuất vai trò, siêu dữ liệu & ánh xạ nhãn ImageNet
+ *   - PHẦN 5: Bộ hợp nhất quyết định phân loại vật thể lai (COCO + ImageNet + Bề mặt + Bút)
+ * ============================================================================
+ */
+
 import type {
   DeviceClassificationStatus,
   FineGrainedDeviceClass,
@@ -7,10 +21,15 @@ import type {
 import type { PhoneSurfaceAnalysis, PhoneSurfaceSide } from './phoneSurfaceAnalyzer';
 import type { PenPencilAnalysis } from './penPencilAnalyzer';
 
+// ============================================================================
+// PHẦN 1: TỪ ĐIỂN NHÃN COCO & IMAGENET MỞ RỘNG SANG TIẾNG VIỆT
+// ============================================================================
+
+/** Bảng dịch chuẩn nhãn vật thể sang tiếng Việt */
 const COCO_VI_LABELS: Record<string, string> = {
   person: 'Người',
   'unknown electronic device': 'Thiết bị điện tử chưa xác định',
-  // Study items (Dụng cụ học tập)
+  // Mục 1.1: Dụng cụ học tập
   pen: 'Bút bi',
   pencil: 'Bút chì',
   'marker pen': 'Bút lông',
@@ -53,14 +72,14 @@ const COCO_VI_LABELS: Record<string, string> = {
   magnifying_glass: 'Kính lúp',
   glasses: 'Kính mắt',
 
-  // Decor items (Đồ trang trí - An toàn nền)
+  // Mục 1.2: Đồ trang trí (An toàn nền)
   'potted plant': 'Chậu cây',
   painting: 'Bức tranh',
   vase: 'Lọ hoa',
   candle: 'Nến trang trí',
   'figurine decor': 'Đồ trang trí',
 
-  // Household items (Đồ gia dụng - An toàn nền / xét ngữ cảnh)
+  // Mục 1.3: Đồ gia dụng (An toàn nền / xét theo ngữ cảnh sử dụng)
   chair: 'Ghế ngồi',
   couch: 'Ghế sofa',
   bed: 'Giường',
@@ -83,7 +102,7 @@ const COCO_VI_LABELS: Record<string, string> = {
   sink: 'Bồn rửa',
   toilet: 'Thiết bị vệ sinh',
 
-  // Distractor items (Vật dụng dễ gây mất tập trung)
+  // Mục 1.4: Vật dụng dễ gây mất tập trung
   'cell phone': 'Điện thoại',
   'game console': 'Máy chơi game',
   joystick: 'Máy chơi game',
@@ -115,7 +134,7 @@ const COCO_VI_LABELS: Record<string, string> = {
   cosmetic: 'Đồ trang điểm',
   'hand mirror': 'Gương cầm tay',
 
-  // Other everyday COCO objects
+  // Mục 1.5: Các vật dụng thông thường khác từ COCO
   remote: 'Điều khiển từ xa',
   camera: 'Máy ảnh',
   speaker: 'Loa',
@@ -147,10 +166,10 @@ const COCO_VI_LABELS: Record<string, string> = {
 };
 
 /**
- * Extra ImageNet-1000 mappings covering small stationery, decor, household, and distractor items.
+ * Bảng ánh xạ bổ sung từ ImageNet-1000 bao phủ văn phòng phẩm nhỏ, đồ trang trí, đồ gia dụng và vật gây nhiễu.
  */
 const IMAGENET_EXTRA_VI: Record<string, { category: string; labelVi: string }> = {
-  // Decor & Paintings & Plants
+  // Đồ trang trí, tranh treo tường & cây cảnh
   flowerpot: { category: 'potted plant', labelVi: 'Chậu cây' },
   pot: { category: 'potted plant', labelVi: 'Chậu cây' },
   daisy: { category: 'potted plant', labelVi: 'Chậu cây / Hoa' },
@@ -163,7 +182,7 @@ const IMAGENET_EXTRA_VI: Record<string, { category: string; labelVi: string }> =
   'rubik cube': { category: 'rubik cube', labelVi: 'Khối Rubik (Đồ chơi)' },
   candle: { category: 'candle', labelVi: 'Nến trang trí' },
 
-  // Household items
+  // Đồ gia dụng trong phòng học
   'table lamp': { category: 'table lamp', labelVi: 'Đèn bàn' },
   lampshade: { category: 'table lamp', labelVi: 'Đèn bàn' },
   'analog clock': { category: 'wall clock', labelVi: 'Đồng hồ treo tường' },
@@ -182,7 +201,7 @@ const IMAGENET_EXTRA_VI: Record<string, { category: string; labelVi: string }> =
   pillow: { category: 'pillow', labelVi: 'Gối tựa' },
   modem: { category: 'router', labelVi: 'Bộ phát Wi-Fi' },
 
-  // Study tools (including small items)
+  // Dụng cụ học tập (bao gồm cả vật nhỏ)
   ballpoint: { category: 'pen', labelVi: 'Bút bi' },
   'ballpoint pen': { category: 'pen', labelVi: 'Bút bi' },
   ballpen: { category: 'pen', labelVi: 'Bút bi' },
@@ -222,7 +241,7 @@ const IMAGENET_EXTRA_VI: Record<string, { category: string; labelVi: string }> =
   backpack: { category: 'backpack', labelVi: 'Ba lô' },
   loupe: { category: 'magnifying_glass', labelVi: 'Kính lúp' },
 
-  // Distractor items (exact requested list)
+  // Vật dễ gây mất tập trung
   'cellular telephone': { category: 'cell phone', labelVi: 'Điện thoại' },
   'dial telephone': { category: 'cell phone', labelVi: 'Điện thoại' },
   'pay-phone': { category: 'cell phone', labelVi: 'Điện thoại' },
@@ -277,8 +296,12 @@ const IMAGENET_BACKGROUND_NOISE = new Set([
   'shower curtain',
 ]);
 
+// ============================================================================
+// PHẦN 2: PHÂN NHÓM VAI TRÒ VẬT THỂ (HỌC TẬP / ĐA NĂNG / TRANG TRÍ / GIA DỤNG / GÂY NHIỄU)
+// ============================================================================
+
 /**
- * 1. Explicit Study Tools (Dụng cụ học tập -> Luôn an toàn & tập trung)
+ * 1. Dụng cụ học tập cốt lõi (Luôn an toàn & hỗ trợ tập trung)
  */
 export const STUDY_TOOL_CATEGORIES = new Set([
   'person',
@@ -324,7 +347,7 @@ export const STUDY_TOOL_CATEGORIES = new Set([
 ]);
 
 /**
- * 2. Dual-Purpose Tech Devices evaluated by Background Bot context (Laptop, Máy tính bảng, Thiết bị chưa rõ)
+ * 2. Thiết bị công nghệ đa năng cần xét ngữ cảnh (Laptop, Máy tính bảng, Thiết bị chưa rõ)
  */
 export const AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES = new Set([
   'laptop',
@@ -333,7 +356,7 @@ export const AMBIGUOUS_STUDY_OR_DISTRACTOR_CATEGORIES = new Set([
 ]);
 
 /**
- * 3. Background Decor (Đồ trang trí -> KHÔNG phải vật gây mất tập trung)
+ * 3. Đồ trang trí nền (KHÔNG bao giờ tính là vật gây mất tập trung)
  */
 export const DECOR_CATEGORIES = new Set([
   'potted plant',
@@ -344,7 +367,7 @@ export const DECOR_CATEGORIES = new Set([
 ]);
 
 /**
- * 4. Background Household Furniture & Utility (Đồ gia dụng -> KHÔNG gây mất tập trung khi không lạm dụng)
+ * 4. Đồ gia dụng & tiện ích phòng học (KHÔNG gây mất tập trung khi không bị lạm dụng giải trí)
  */
 export const HOUSEHOLD_CATEGORIES = new Set([
   'chair',
@@ -371,7 +394,7 @@ export const HOUSEHOLD_CATEGORIES = new Set([
 ]);
 
 /**
- * 5. Explicit Distractor Items (Vật dụng dễ gây mất tập trung)
+ * 5. Danh mục vật dụng dễ gây mất tập trung
  */
 export const EXPLICIT_DISTRACTOR_CATEGORIES = new Set([
   'cell phone',
@@ -428,6 +451,11 @@ export const STUDY_ALLOWED_CATEGORIES = new Set([
   ...HOUSEHOLD_CATEGORIES,
 ]);
 
+// ============================================================================
+// PHẦN 3: TẬP TỪ KHÓA NHẬN DIỆN NHANH CHO BÚT, MÁY TÍNH, ĐIỆN THOẠI, RUBIK
+// ============================================================================
+
+/** Các nhãn COCO hay bị nhầm với bút hoặc điện thoại để kích hoạt phân loại lại bằng ImageNet/Pixel */
 export const PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES = new Set([
   'toothbrush',
   'remote',
@@ -558,12 +586,18 @@ const IMAGENET_RUBIK_CLUES = new Set([
   'digital clock',
 ]);
 
+// ============================================================================
+// PHẦN 4: CÁC HÀM TRUY XUẤT VAI TRÒ, SIÊU DỮ LIỆU & ÁNH XẠ NHÃN IMAGENET
+// ============================================================================
+
+/** Nhãn hiển thị của 3 nhóm vật thể chính */
 export const PRIMARY_GROUP_LABELS: Record<ObjectPrimaryGroup, { vi: string; en: string }> = {
   study_tool: { vi: 'Vật dụng học tập', en: 'Study Tools' },
   decor: { vi: 'Đồ trang trí / Gia dụng an toàn', en: 'Safe Decor / Household' },
   distractor: { vi: 'Vật gây mất tập trung', en: 'Distractors' },
 };
 
+/** Xác định vai trò chi tiết của một danh mục vật thể */
 export function getObjectRole(category: string): ObjectRole {
   const norm = normalizeObjectCategory(category);
   if (STUDY_TOOL_CATEGORIES.has(norm)) return 'study';
@@ -845,7 +879,7 @@ export function extractUniversalImageNetObject(
       };
     }
 
-    // Wall art / framed painting heuristic when rectangular upper background frame appears
+    // Gợi ý tranh treo tường / khung ảnh khi khung chữ nhật xuất hiện ở nửa trên phông nền
     if (
       (spaced.includes('frame') || spaced.includes('altar') || spaced.includes('brass')) &&
       normBox &&
@@ -861,7 +895,7 @@ export function extractUniversalImageNetObject(
 
     const extra = IMAGENET_EXTRA_VI[raw] || IMAGENET_EXTRA_VI[spaced];
     if (extra) {
-      // Distinguish real full-sized cars outdoors vs small toy cars inside a desk/hand ROI
+      // Phân biệt ô tô thật ngoài trời với mô hình xe đồ chơi nhỏ trên bàn hoặc trong tay
       if (extra.category === 'toy car' && area > 0.48) {
         continue;
       }
@@ -919,6 +953,14 @@ export function pickBestObjectCategory(
   return top;
 }
 
+// ============================================================================
+// PHẦN 5: BỘ HỢP NHẤT QUYẾT ĐỊNH PHÂN LOẠI VẬT THỂ LAI
+// ============================================================================
+
+/**
+ * Hợp nhất đa tín hiệu (COCO + ImageNet + Phân tích bề mặt + Phân tích thân bút)
+ * để đưa ra nhãn vật thể chính xác và tránh báo nhầm điện thoại / máy tính cầm tay.
+ */
 export function resolveHybridObjectCategory(params: {
   cocoCategories: { categoryName?: string; score?: number }[];
   normBox: { x: number; y: number; width: number; height: number };
@@ -949,7 +991,7 @@ export function resolveHybridObjectCategory(params: {
   const isSlenderShape = aspect >= 1.9 || aspect <= 0.48;
   const confusable = PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES.has(cocoCat);
 
-  // Small COCO 'car' / 'truck' inside classroom desk or hand is a Toy Car (Xe đồ chơi)
+  // Nhãn 'car' / 'truck' kích thước nhỏ trên bàn học hoặc cầm trên tay được quy về Xe đồ chơi
   if ((cocoCat === 'car' || cocoCat === 'truck') && (nearHandPinch || area < 0.25)) {
     cocoCat = 'toy car';
   }
@@ -995,7 +1037,7 @@ export function resolveHybridObjectCategory(params: {
     }
   }
 
-  // 0.5 Fine-Grained Rubik's Cube (Đồ chơi) detector before ball/clock/phone/calc heuristics
+  // Mục 5.1: Ưu tiên phát hiện khối Rubik (Đồ chơi) trước các luật bóng/đồng hồ/điện thoại/máy tính
   const rubikScore = phoneSurface?.rubikScore || 0;
   const rubikConfusableCoco = new Set([
     'sports ball',
@@ -1045,7 +1087,7 @@ export function resolveHybridObjectCategory(params: {
     };
   }
 
-  // 1. Protect genuine study stationery (erasers, sharpeners, USBs, rulers, pencil cases, pens, pencils)
+  // Mục 5.2: Bảo vệ các dụng cụ học tập thật (tẩy, gọt bút chì, USB, thước, hộp bút, bút bi, bút chì)
   const studyMatch = imgCats.length > 0 ? extractStudyItemFromImageNet(imgCats, confusable ? 0.09 : 0.14) : null;
   const isHardStationery =
     studyMatch &&
@@ -1072,7 +1114,7 @@ export function resolveHybridObjectCategory(params: {
     };
   }
 
-  // 2. Fine-Grained Handheld Calculator vs Smartphone Classification (Level 1-4 Visual Evidence)
+  // Mục 5.3: Phân loại chi tiết Máy tính cầm tay với Điện thoại dựa trên bằng chứng bề mặt
   const backScore = phoneSurface?.backScore || 0;
   const frontScore = phoneSurface?.frontScore || 0;
   const phoneAspect = phoneSurface?.isPhoneAspect ?? (aspect >= 0.30 && aspect <= 0.88);
@@ -1106,7 +1148,7 @@ export function resolveHybridObjectCategory(params: {
       (hasExplicitCalcImg && calcImgScore >= 0.24));
 
   if (isHandheldElectronicCandidate && (phoneAspect || calcAspect)) {
-    // A. Confirmed Handheld Calculator (multi-axis physical keypad + compact LCD or explicit calculator clues)
+    // Trường hợp A: Xác nhận Máy tính cầm tay (lưới phím vật lý nhiều hàng/cột + màn hình LCD gọn hoặc gợi ý từ ImageNet)
     if (
       cocoCat === 'calculator' ||
       (hasExplicitCalcImg && (calcImgScore >= 0.26 || calcSurfaceScore >= 0.44)) ||
@@ -1135,7 +1177,7 @@ export function resolveHybridObjectCategory(params: {
       };
     }
 
-    // B. Confirmed Smartphone (Front touchscreen OR Rear camera module + body)
+    // Trường hợp B: Xác nhận Điện thoại (màn hình cảm ứng mặt trước HOẶC cụm camera mặt sau)
     if (phoneAspect) {
       const hasStrongPhoneSurface =
         frontPhoneEvidenceScore >= 0.42 ||
@@ -1182,7 +1224,7 @@ export function resolveHybridObjectCategory(params: {
         };
       }
 
-      // C. Ambiguous or Insufficient Visual Evidence -> UNKNOWN_ELECTRONIC_DEVICE (No false distraction penalty)
+      // Trường hợp C: Mơ hồ hoặc thiếu bằng chứng bề mặt -> trả về UNKNOWN_ELECTRONIC_DEVICE (không phạt nhầm mất tập trung)
       if (
         (cocoCat === 'cell phone' || cocoCat === 'remote' || rawCocoPhoneScore >= 0.14) &&
         !isHardStationery
@@ -1246,7 +1288,7 @@ export function resolveHybridObjectCategory(params: {
     }
   }
 
-  // 3. Large tablet check: COCO 'tv' or 'book' or 'laptop' that ImageNet identifies as hand-held tablet
+  // Mục 5.4: Kiểm tra máy tính bảng cỡ lớn khi COCO nhận thành TV/sách/laptop nhưng ImageNet báo tablet
   const tabletHit = imgCats.some((c) => {
     const nm = normalizeObjectCategory(c.categoryName || '').replace(/_/g, ' ').split(',')[0].trim();
     return (nm === 'hand-held computer' || nm === 'handheld computer' || nm === 'ipod') && Number(c.score || 0) >= 0.14;
@@ -1266,7 +1308,7 @@ export function resolveHybridObjectCategory(params: {
     };
   }
 
-  // 4. Slender pen/pencil analysis & fine-grained classification (Ballpoint pen vs Pencil)
+  // Mục 5.5: Phân tích vật thon dài & phân loại tinh Bút bi và Bút chì
   const pp = penPencilAnalysis;
   const isPenOrPencilCoco =
     cocoCat === 'pen' ||
@@ -1308,7 +1350,7 @@ export function resolveHybridObjectCategory(params: {
     };
   }
 
-  // 5. Universal ImageNet refinement (decor/paintings/plants, snacks/comic books, small stationery, gadgets)
+  // Mục 5.6: Tinh chỉnh tổng quát bằng ImageNet (đồ trang trí, đồ ăn vặt, truyện tranh, văn phòng phẩm nhỏ)
   if (imgCats.length > 0 && cocoCat !== 'person') {
     const uni = extractUniversalImageNetObject(imgCats, 0.10, detConf < 0.45 ? 0.19 : 0.42, normBox);
     if (uni && (detConf < 0.45 || uni.score >= 0.44 || (cocoCat === 'book' && ['comic book', 'magazine', 'novel', 'workbook', 'notebook'].includes(uni.category)))) {

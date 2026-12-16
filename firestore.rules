@@ -147,7 +147,7 @@ service cloud.firestore {
         'consent', 'faceSignatureMaps', 'habitBaseline', 'stats', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'id', 'ownerId', 'name', 'birthYear', 'gender', 'className',
+        'id', 'ownerId', 'name', 'phoneNumber', 'birthYear', 'gender', 'className',
         'consent', 'faceSignatureMaps', 'habitBaseline', 'stats', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
@@ -156,6 +156,11 @@ service cloud.firestore {
       isValidId(data.ownerId) &&
       data.ownerId == userId &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 64 &&
+      (!('phoneNumber' in data) || (
+        data.phoneNumber is string &&
+        data.phoneNumber.size() <= 24 &&
+        data.phoneNumber.matches('^[+0-9().\\s-]{0,24}$')
+      )) &&
       data.birthYear is int && data.birthYear >= 1950 && data.birthYear <= 2035 &&
       data.gender is string && data.gender in ['Nam', 'Nữ', 'Khác'] &&
       data.className is string && data.className.size() <= 32 &&
@@ -457,7 +462,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           hasValidParentUser(userId) &&
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'birthYear', 'gender', 'className', 'consent', 'faceSignatureMaps', 'habitBaseline', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phoneNumber', 'birthYear', 'gender', 'className', 'consent', 'faceSignatureMaps', 'habitBaseline', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['habitBaseline', 'stats', 'updatedAt'])
           );
         allow delete: if isValidId(userId) && isValidId(studentId) && isVerifiedOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);

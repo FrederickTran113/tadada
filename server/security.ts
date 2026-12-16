@@ -1,23 +1,39 @@
+// ============================================================================
+// BẢO MẬT MÁY CHỦ (SERVER SECURITY GUARDS)
+// Gồm các phần:
+//   PHẦN 1: Xác thực Firebase Bearer JWT qua JWKS
+//   PHẦN 2: Kiểm tra IP nội bộ & Chống tấn công SSRF cho Public Link
+//   PHẦN 3: Bộ giới hạn tần suất request theo cửa sổ trượt (Rate Limiter)
+// ============================================================================
+
 import net from 'node:net';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 
+// ----------------------------------------------------------------------------
+// PHẦN 1: XÁC THỰC FIREBASE BEARER JWT QUA JWKS
+// ----------------------------------------------------------------------------
+
+// Mục 1.1: Khởi tạo tập khóa công khai JWKS của Google Secure Token
 const FIREBASE_JWKS_URL = new URL(
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'
 );
 const remoteJwks = createRemoteJWKSet(FIREBASE_JWKS_URL);
 
+/** Thông tin người dùng đã được xác thực từ Firebase ID Token */
 export interface VerifiedFirebaseUser {
   uid: string;
   email: string;
   name: string;
 }
 
+/** Tách chuỗi JWT từ header Authorization dạng "Bearer <token>" */
 export function extractBearerToken(authHeader: string | undefined): string | null {
   if (!authHeader || typeof authHeader !== 'string') return null;
   const match = authHeader.trim().match(/^Bearer\s+([A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+)$/i);
   return match ? match[1] : null;
 }
 
+/** Xác thực chữ ký JWT, issuer, audience và trạng thái xác minh email của Firebase ID Token */
 export async function verifyFirebaseBearerToken(
   authHeader: string | undefined,
   projectId: string
@@ -27,6 +43,7 @@ export async function verifyFirebaseBearerToken(
     throw new Error('Missing or malformed Authorization Bearer token.');
   }
 
+  // Đối chiếu chữ ký token với JWKS của Firebase theo đúng projectId
   const issuer = `https://securetoken.google.com/${projectId}`;
   const { payload } = await jwtVerify(token, remoteJwks, {
     issuer,
@@ -54,6 +71,12 @@ export async function verifyFirebaseBearerToken(
   return { uid, email, name };
 }
 
+// ----------------------------------------------------------------------------
+// PHẦN 2: KIỂM TRA IP NỘI BỘ & CHỐNG TẤN CÔNG SSRF CHO PUBLIC LINK
+// ----------------------------------------------------------------------------
+
+// Mục 2.1: Nhận diện dải IP nội bộ / loopback / metadata đám mây
+/** Kiểm tra một địa chỉ IPv4 hoặc IPv6 có thuộc mạng nội bộ hay dải dành riêng không */
 export function isPrivateOrReservedIp(ipRaw: string): boolean {
   const ip = ipRaw.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
   if (net.isIPv4(ip)) {
@@ -62,6 +85,7 @@ export function isPrivateOrReservedIp(ipRaw: string): boolean {
       return true;
     }
     const [a, b] = parts;
+    // Chặn dải 0.x, 10.x, 127.x (loopback), 169.254.x (cloud metadata), 172.16-31.x, 192.168.x, CGNAT & multicast
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
@@ -84,6 +108,8 @@ export function isPrivateOrReservedIp(ipRaw: string): boolean {
   return false;
 }
 
+// Mục 2.2: Kiểm tra danh sách tên miền hợp lệ cho đường dẫn Public
+/** Xác thực URL trước khi máy chủ thực hiện probe để ngăn lỗ hổng SSRF */
 export function validatePublicCheckUrl(
   rawUrl: string,
   opts?: {
@@ -112,6 +138,7 @@ export function validatePublicCheckUrl(
     return { valid: false, reason: 'URL không được chứa thông tin xác thực.' };
   }
 
+  // Từ chối localhost, tên miền nội bộ và truy cập trực tiếp bằng địa chỉ IP
   const host = parsed.hostname.toLowerCase();
   if (
     !host ||
@@ -125,6 +152,7 @@ export function validatePublicCheckUrl(
     return { valid: false, reason: 'Từ chối kiểm tra địa chỉ nội bộ hoặc IP trực tiếp.' };
   }
 
+  // Xây dựng tập tên miền cho phép từ biến môi trường và host hiện tại của request
   const allowedExactHosts = new Set<string>();
   const addHost = (candidate: string | undefined) => {
     if (!candidate || candidate === 'MY_APP_URL') return;
@@ -132,7 +160,7 @@ export function validatePublicCheckUrl(
       const h = candidate.includes('://') ? new URL(candidate).hostname.toLowerCase() : candidate.split(':')[0].toLowerCase();
       if (h) allowedExactHosts.add(h);
     } catch {
-      // Ignore malformed env host
+      // Bỏ qua chuỗi host cấu hình không hợp lệ
     }
   };
 
@@ -159,10 +187,16 @@ export function validatePublicCheckUrl(
   return { valid: true, normalizedOrigin: parsed.origin };
 }
 
+// ----------------------------------------------------------------------------
+// PHẦN 3: BỘ GIỚI HẠN TẦN SUẤT REQUEST THEO CỬA SỔ TRƯỢT (RATE LIMITER)
+// ----------------------------------------------------------------------------
+
+/** Giao diện bộ đếm giới hạn số request theo khóa IP hoặc UID */
 export interface RateLimiter {
   consume: (key: string) => { allowed: boolean; remaining: number; resetMs: number };
 }
 
+/** Tạo bộ giới hạn tần suất request theo thuật toán sliding window trong bộ nhớ */
 export function createRateLimiter(maxRequests: number, windowMs: number): RateLimiter {
   const buckets = new Map<string, number[]>();
   let lastPruneAt = Date.now();
@@ -170,6 +204,7 @@ export function createRateLimiter(maxRequests: number, windowMs: number): RateLi
   return {
     consume(key: string) {
       const now = Date.now();
+      // Định kỳ dọn dẹp các khóa đã hết hạn để tránh rò rỉ bộ nhớ
       if (now - lastPruneAt > windowMs) {
         lastPruneAt = now;
         for (const [k, stamps] of buckets.entries()) {

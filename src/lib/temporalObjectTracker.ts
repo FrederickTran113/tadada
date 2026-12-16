@@ -1,3 +1,11 @@
+// ============================================================================
+// BỘ THEO DÕI & XÁC THỰC VẬT THỂ ĐA KHUNG HÌNH (TEMPORAL OBJECT TRACKER)
+// Gồm các phần:
+//   PHẦN 1: Kiểu dữ liệu mẫu bầu chọn & trạng thái theo dõi không gian
+//   PHẦN 2: Các hàm phụ trợ đo IoU, khoảng cách tâm & làm mượt khung bao EMA
+//   PHẦN 3: Thuật toán bỏ phiếu đa khung hình chống nhiễu & chống đảo nhãn
+// ============================================================================
+
 import type {
   DeviceClassificationStatus,
   FineGrainedDeviceClass,
@@ -11,6 +19,10 @@ import {
   translateObjectLabelVi,
 } from './objectLabels';
 
+// ----------------------------------------------------------------------------
+// PHẦN 1: KIỂU DỮ LIỆU MẪU BẦU CHỌN & TRẠNG THÁI THEO DÕI KHÔNG GIAN
+// ----------------------------------------------------------------------------
+
 interface VoteSample {
   timestampMs: number;
   category: string;
@@ -23,6 +35,7 @@ interface VoteSample {
   labelVi: string;
 }
 
+/** Bản ghi theo dõi liên tục một vật thể qua nhiều khung hình */
 export interface TrackedObjectEntry {
   trackingId: string;
   bbox: { x: number; y: number; width: number; height: number };
@@ -39,11 +52,13 @@ export interface TrackedObjectEntry {
   confirmedEmitted: boolean;
 }
 
+/** Bộ nhớ trạng thái theo dõi vật thể qua thời gian */
 export interface TemporalObjectTrackerState {
   nextSeq: number;
   entries: Map<string, TrackedObjectEntry>;
 }
 
+/** Khởi tạo bộ theo dõi vật thể đa khung hình rỗng */
 export function createTemporalTrackerState(): TemporalObjectTrackerState {
   return {
     nextSeq: 1,
@@ -51,6 +66,11 @@ export function createTemporalTrackerState(): TemporalObjectTrackerState {
   };
 }
 
+// ----------------------------------------------------------------------------
+// PHẦN 2: HÀM PHỤ TRỢ HÌNH HỌC & LÀM MƯỢT KHUNG BAO EMA
+// ----------------------------------------------------------------------------
+
+/** Tính độ chồng lấn IoU giữa hai khung hình chữ nhật */
 function boxIoU(
   a: { x: number; y: number; width: number; height: number },
   b: { x: number; y: number; width: number; height: number }
@@ -64,6 +84,7 @@ function boxIoU(
   return inter / Math.max(1e-5, a.width * a.height + b.width * b.height - inter);
 }
 
+/** Tính khoảng cách Euclid giữa tâm hai khung bao */
 function centerDistance(
   a: { x: number; y: number; width: number; height: number },
   b: { x: number; y: number; width: number; height: number }
@@ -75,6 +96,7 @@ function centerDistance(
   return Math.hypot(acx - bcx, acy - bcy);
 }
 
+/** Làm mượt vị trí và kích thước khung bao bằng trung bình trượt EMA */
 function smoothBbox(
   prev: { x: number; y: number; width: number; height: number },
   curr: { x: number; y: number; width: number; height: number },
@@ -89,6 +111,7 @@ function smoothBbox(
   };
 }
 
+// Tập thiết bị điện tử cầm tay có thể ghép chuỗi chéo trong cùng một track khi góc nhìn thay đổi
 const HANDHELD_ELECTRONIC_SET = new Set([
   'cell phone',
   'calculator',
@@ -96,9 +119,13 @@ const HANDHELD_ELECTRONIC_SET = new Set([
   'remote',
 ]);
 
+// ----------------------------------------------------------------------------
+// PHẦN 3: THUẬT TOÁN BỎ PHIẾU ĐA KHUNG HÌNH & CHỐNG ĐẢO NHÃN (HYSTERESIS)
+// ----------------------------------------------------------------------------
+
 /**
- * Applies frame-to-frame spatial tracking + confidence-weighted multi-frame confirmation & voting
- * so transient 1-frame noise does not cause false alerts or flip SMARTPHONE <-> HANDHELD_CALCULATOR.
+ * Thực hiện ghép cặp không gian liên khung hình và bỏ phiếu theo trọng số độ tin cậy,
+ * giúp loại bỏ nhiễu 1 khung hình và ngăn nhấp nháy giữa Điện thoại <-> Máy tính cầm tay.
  */
 export function applyTemporalObjectVoting(
   state: TemporalObjectTrackerState,
@@ -106,7 +133,7 @@ export function applyTemporalObjectVoting(
   nowMs: number,
   lang: 'vi' | 'en' = 'vi'
 ): LiveDetectedObject[] {
-  // Prune stale tracks older than 2.8 seconds
+  // Mục 3.1: Dọn bỏ các track vật thể đã rời khung hình quá 2.8 giây
   for (const [id, entry] of state.entries.entries()) {
     if (nowMs - entry.lastSeenMs > 2800) {
       state.entries.delete(id);
@@ -117,7 +144,7 @@ export function applyTemporalObjectVoting(
   const output: LiveDetectedObject[] = [];
 
   for (const cand of candidates) {
-    // Match candidate to existing spatial track
+    // Mục 3.2: Ghép ứng viên hiện tại với track không gian đang có
     let bestEntry: TrackedObjectEntry | null = null;
     let bestMatchScore = 0;
 
@@ -160,7 +187,7 @@ export function applyTemporalObjectVoting(
     if (!bestEntry) {
       const trackingId = `trk_obj_${state.nextSeq++}`;
       claimedTrackIds.add(trackingId);
-      // Fast-track ONLY ultra-confident confirmed detections; weak/uncertain detections wait for >=2 frames
+      // Chỉ cho xuất ngay ở khung đầu nếu phân loại đã CONFIRMED với độ tin cậy rất cao; trường hợp yếu phải đợi >= 2 khung
       const passesFirstFrameFastTrack =
         clsStatus === 'CONFIRMED' && clsConf >= 0.78 && detConf >= 0.62;
 
@@ -212,7 +239,7 @@ export function applyTemporalObjectVoting(
     bestEntry.bbox = smoothBbox(bestEntry.bbox, cand.bbox, 0.45);
     bestEntry.lastSeenMs = nowMs;
 
-    // Keep sliding window of last 2.2s (up to 7 frames)
+    // Mục 3.3: Lưu cửa sổ trượt 2.2 giây gần nhất (tối đa 7 phiếu bầu) và làm mượt khung bao
     bestEntry.votes = bestEntry.votes
       .filter((v) => nowMs - v.timestampMs <= 2200)
       .slice(-6);
@@ -228,7 +255,7 @@ export function applyTemporalObjectVoting(
       labelVi: cand.labelVi,
     });
 
-    // Confidence-weighted voting across sliding window
+    // Tổng hợp điểm bầu chọn có trọng số theo độ chắc chắn của phân loại
     const weightByCategory = new Map<
       string,
       {
@@ -289,7 +316,7 @@ export function applyTemporalObjectVoting(
       }
     }
 
-    // Hysteresis: do not flip away from an established CONFIRMED class on a single frame unless strong opposing votes accumulate
+    // Mục 3.4: Độ trễ chuyển nhãn (Hysteresis) chống lật nhãn bất thường chỉ vì 1 khung nhiễu
     const prevRec = weightByCategory.get(bestEntry.stableCategory);
     const prevWeight = prevRec ? prevRec.weight : 0;
     const shouldSwitch =
@@ -320,7 +347,7 @@ export function applyTemporalObjectVoting(
     bestEntry.stableZone = cand.interactionZone || bestEntry.stableZone;
     bestEntry.stableEvidence = mergedEvidence;
 
-    // Require >= 2 corroborating frames (or prior confirmed emission) to eliminate 1-frame hallucinations
+    // Yêu cầu tối thiểu >= 2 khung hình xác thực liên tiếp trước khi phát ra kết quả
     if (bestEntry.votes.length >= 2) {
       bestEntry.confirmedEmitted = true;
     }

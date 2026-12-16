@@ -1,7 +1,20 @@
+/* ============================================================================
+ * TỆP: src/index.css
+ * VAI TRÒ: Bảng biến giao diện (light/dark theme), hiệu ứng kính mờ và animation nền.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Cấu hình Tailwind v4 & biến màu chủ đề Sáng / Tối
+ *   - PHẦN 2: Kiểu chữ nền tảng (Base Typography & Canvas)
+ *   - PHẦN 3: Thẻ kính mờ (Glassmorphism) và ô nhập liệu
+ *   - PHẦN 4: Hiệu ứng chạm gợn sóng, thanh cuộn và chuyển động nền
+ *   - PHẦN 5: Quy tắc hiển thị khi in báo cáo (@media print)
+ * ============================================================================ */
+
+/* PHẦN 1: Cấu hình Tailwind v4 & biến màu chủ đề Sáng / Tối */
 @import "tailwindcss";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Biến màu mặc định cho giao diện Sáng */
 :root {
   --bg-canvas: #F3F6FB;
   --bg-sidebar: rgba(255, 255, 255, 0.88);
@@ -32,6 +45,7 @@
     #F3F6FB;
 }
 
+/* Biến màu ghi đè khi kích hoạt chế độ Tối (html.dark) */
 html.dark {
   --bg-canvas: #0B1220;
   --bg-sidebar: rgba(17, 28, 48, 0.9);
@@ -55,6 +69,7 @@ html.dark {
     #0B1220;
 }
 
+/* PHẦN 2: Kiểu chữ nền tảng (Base Typography & Canvas) */
 @layer base {
   html {
     font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
@@ -75,7 +90,7 @@ html.dark {
   }
 }
 
-/* Primary SaaS Cards & Glass Surfaces */
+/* PHẦN 3: Thẻ kính mờ (Glassmorphism) và ô nhập liệu */
 .glass-panel {
   background: var(--glass-bg);
   backdrop-filter: blur(20px) saturate(135%);
@@ -123,7 +138,7 @@ html.dark .glass-input:focus {
   box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.18);
 }
 
-/* Touch Ripple & Smooth Interactive Surfaces */
+/* PHẦN 4: Hiệu ứng chạm gợn sóng, thanh cuộn và chuyển động nền */
 @keyframes touch-ripple-expand {
   0% {
     transform: translate(-50%, -50%) scale(0);
@@ -162,7 +177,7 @@ html.dark .glass-input:focus {
   transform: scale(0.985);
 }
 
-/* Custom Scrollbar for Dashboards */
+/* Thanh cuộn tùy chỉnh cho bảng điều khiển */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -181,7 +196,7 @@ html.dark .glass-input:focus {
   background: rgba(148, 163, 184, 0.52);
 }
 
-/* Ambient Motion Effects for Background */
+/* Hiệu ứng ánh sáng trôi nhẹ cho lớp nền */
 @keyframes aurora-drift-a {
   0%, 100% {
     transform: translate3d(0, 0, 0) scale(1);
@@ -235,7 +250,7 @@ html.dark .glass-input:focus {
   }
 }
 
-/* Print Layout for Reports */
+/* PHẦN 5: Quy tắc hiển thị khi in báo cáo (@media print) */
 @media print {
   body {
     background: #ffffff !important;

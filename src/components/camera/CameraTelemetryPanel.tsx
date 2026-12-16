@@ -1,3 +1,12 @@
+/**
+ * TỆP: src/components/camera/CameraTelemetryPanel.tsx
+ * VAI TRÒ: Bảng hiển thị thông số sinh trắc học thời gian thực và danh sách vật thể YOLO trong khung hình.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khai báo Props & lọc danh sách dụng cụ học tập an toàn
+ *   - PHẦN 2: Thanh trạng thái cảnh báo trực tiếp & bộ đếm giữ tư thế (ngáp, cúi đầu, quay mặt)
+ *   - PHẦN 3: Lưới thông số sinh trắc học (EAR, MAR, Gaze, Yaw/Pitch, PERCLOS)
+ *   - PHẦN 4: Danh sách vật thể YOLO theo thời gian thực & thanh tiến trình 2 giây
+ */
 import { AlertTriangle, Box, Eye } from 'lucide-react';
 import type { LiveDetectedObject, LiveFaceMetrics } from '../../types';
 import { tr } from '../../lib/i18n';
@@ -8,6 +17,7 @@ import {
   YAWN_HOLD_TARGET_MS,
 } from '../../lib/visionEngine';
 
+// PHẦN 1: Khai báo Props & lọc danh sách dụng cụ học tập an toàn
 interface CameraTelemetryPanelProps {
   lang: 'vi' | 'en';
   mode: 'idle' | 'webcam' | 'simulation';
@@ -33,7 +43,7 @@ export function CameraTelemetryPanel({
 
   return (
     <>
-      {/* Live Alert Status & Hold Timers */}
+      {/* PHẦN 2: Thanh trạng thái cảnh báo trực tiếp & bộ đếm giữ tư thế */}
       <div className="space-y-2">
         <div className="text-xs font-medium px-3.5 py-2.5 rounded-xl glass-subtle flex items-center gap-2">
           <Eye className="w-4 h-4 shrink-0 text-blue-600 dark:text-cyan-400" />
@@ -141,9 +151,63 @@ export function CameraTelemetryPanel({
             </div>
           </div>
         )}
+
+        {primaryMetric?.ticStatus?.alertActive && (
+          <div className="px-3.5 py-2.5 rounded-xl border border-yellow-400 bg-yellow-400/20 text-yellow-950 dark:bg-yellow-500/20 dark:border-yellow-400/80 dark:text-yellow-100 space-y-1">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold">
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-yellow-600 dark:text-yellow-300" />
+                {tr(lang, 'Có dấu hiệu bệnh tic (4–5 phút)', 'Possible Tic Signs Observed (4–5 min)')}
+              </span>
+              <span className="font-mono text-[11px] shrink-0">
+                {primaryMetric.ticStatus.burstCount} {tr(lang, 'đợt', 'bouts')}
+              </span>
+            </div>
+            <p className="text-[11px] leading-snug">
+              {primaryMetric.ticStatus.messageVi ||
+                tr(
+                  lang,
+                  `Biểu hiện lặp lại: ${primaryMetric.ticStatus.windowSignsVi}. Chỉ mang tính theo dõi tham khảo.`,
+                  `Repeated signs: ${primaryMetric.ticStatus.windowSignsVi}. Reference observation only.`
+                )}
+            </p>
+          </div>
+        )}
+
+        {primaryMetric?.ticStatus &&
+          !primaryMetric.ticStatus.alertActive &&
+          primaryMetric.ticStatus.burstCount > 0 && (
+            <div className="px-3.5 py-2 rounded-xl border border-yellow-400/45 bg-yellow-400/10 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                <span className="font-semibold text-yellow-700 dark:text-yellow-300 flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  {tr(lang, 'Theo dõi dấu hiệu Tic (4–5 phút)', 'Tic Observation (4–5 min)')}
+                </span>
+                <span className="text-yellow-800 dark:text-yellow-200">
+                  {primaryMetric.ticStatus.burstCount} {tr(lang, 'đợt', 'bouts')} ·{' '}
+                  {Math.floor(primaryMetric.ticStatus.windowElapsedMs / 60000)}:
+                  {String(Math.floor((primaryMetric.ticStatus.windowElapsedMs % 60000) / 1000)).padStart(2, '0')} / 4:00
+                </span>
+              </div>
+              {(primaryMetric.ticStatus.recentSignsVi || primaryMetric.ticStatus.windowSignsVi) && (
+                <div className="text-[10.5px] text-yellow-800 dark:text-yellow-200 truncate">
+                  {tr(lang, 'Biểu hiện:', 'Signs:')}{' '}
+                  {primaryMetric.ticStatus.recentSignsVi || primaryMetric.ticStatus.windowSignsVi}
+                </div>
+              )}
+              <div className="h-1.5 rounded-full bg-yellow-200/60 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-yellow-400 transition-all"
+                  style={{
+                    width: `${Math.min(100, Math.round((primaryMetric.ticStatus.windowElapsedMs / 240000) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
       </div>
 
-      {/* Biometric Telemetry Grid: EAR, MAR, Gaze, Head Pose, PERCLOS */}
+      {/* PHẦN 3: Lưới thông số sinh trắc học (EAR, MAR, Gaze, Head Pose, PERCLOS) */}
       <div className="grid grid-cols-2 gap-2.5 text-xs">
         {[
           {
@@ -188,7 +252,7 @@ export function CameraTelemetryPanel({
         ))}
       </div>
 
-      {/* YOLO Live In-Frame & Study-vs-Distractor Objects Summary */}
+      {/* PHẦN 4: Danh sách vật thể YOLO trực tiếp & phân loại Học tập / Trang trí / Xao nhãng */}
       <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 space-y-2.5">
         <div className="flex items-center justify-between text-xs font-semibold text-blue-600 dark:text-cyan-400">
           <span className="inline-flex items-center gap-1.5">

@@ -1,9 +1,19 @@
 /**
- * RFC-4180 compliant CSV parser and serializer.
- * Handles UTF-8 BOM, quoted fields with embedded commas/newlines,
- * escaped double quotes (""), and formula-injection sanitization on export.
+ * ============================================================================
+ * TỆP: src/lib/csvUtils.ts
+ * VAI TRÒ: Bộ đọc và xuất CSV chuẩn RFC-4180 an toàn trước lỗi dấu phẩy/xuống dòng
+ *          và chống tấn công chèn công thức bảng tính (Formula Injection)
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Phân tích chuỗi CSV thành mảng 2 chiều (hỗ trợ UTF-8 BOM & dấu ngoặc kép)
+ *   - PHẦN 2: Thoát ký tự đặc biệt & vô hiệu hóa công thức khi xuất ô CSV
+ * ============================================================================
  */
 
+// ============================================================================
+// PHẦN 1: PHÂN TÍCH CHUỖI CSV THÀNH MẢNG 2 CHIỀU
+// ============================================================================
+
+/** Tách nội dung file CSV thành từng dòng và từng cột theo chuẩn RFC-4180 */
 export function parseCsvRows(rawText: string): string[][] {
   const text = rawText.replace(/^\uFEFF/, '');
   const rows: string[][] = [];
@@ -63,9 +73,14 @@ export function parseCsvRows(rawText: string): string[][] {
   return rows;
 }
 
+// ============================================================================
+// PHẦN 2: THOÁT KÝ TỰ ĐẶC BIỆT & VÔ HIỆU HÓA CÔNG THỨC KHI XUẤT Ô CSV
+// ============================================================================
+
+/** Bọc giá trị ô trong dấu ngoặc kép và chặn ký tự khởi đầu công thức (=, +, -, @, tab, cr) */
 export function escapeCsvCell(value: unknown): string {
   const raw = String(value ?? '');
-  // Guard against spreadsheet formula injection (=, +, -, @, tab, cr)
+  // Ngăn chặn chèn công thức nguy hiểm khi mở bằng Excel / Google Sheets
   const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   return `"${neutralized.replace(/"/g, '""')}"`;
 }

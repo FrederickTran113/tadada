@@ -1,3 +1,15 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/wordExport.ts
+ * VAI TRÒ: Chuyển đổi báo cáo Markdown kỹ thuật, báo cáo phiên đo tập trung
+ *          và lịch sử thay đổi dự án sang tệp Microsoft Word (.docx) để tải xuống
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Bộ làm sạch công thức LaTeX, phân tách định dạng chữ đậm/nghiêng/code & tải Blob
+ *   - PHẦN 2: Chuyển đổi báo cáo kỹ thuật Markdown sang file Word
+ *   - PHẦN 3: Xuất báo cáo tập trung / phiếu nhận xét thói quen & lịch sử dự án ra Word
+ * ============================================================================
+ */
+
 import {
   AlignmentType,
   BorderStyle,
@@ -20,7 +32,13 @@ import type {
   StudentProfile,
 } from '../types';
 import { getDistractorGroupVi } from './objectLabels';
+import { buildChangelogDocument } from './changelogDocx';
 
+// ============================================================================
+// PHẦN 1: LÀM SẠCH CÔNG THỨC LATEX, PHÂN TÁCH ĐỊNH DẠNG CHỮ & TẢI BLOB
+// ============================================================================
+
+/** Quy đổi ký hiệu toán LaTeX trong Markdown sang ký tự Unicode dễ đọc trong Word */
 function cleanMathText(raw: string): string {
   return raw
     .replace(/\$\$/g, '')
@@ -43,6 +61,7 @@ function cleanMathText(raw: string): string {
     .trim();
 }
 
+/** Tách chuỗi Markdown nội dòng (**đậm**, *nghiêng*, `code`) thành mảng TextRun của Word */
 function parseInlineRuns(text: string, baseColor = '1E293B', baseSize = 21): TextRun[] {
   const cleaned = cleanMathText(text);
   const runs: TextRun[] = [];
@@ -112,6 +131,7 @@ function parseInlineRuns(text: string, baseColor = '1E293B', baseSize = 21): Tex
     : [new TextRun({ text: cleaned, font: 'Calibri', size: baseSize, color: baseColor })];
 }
 
+/** Tạo liên kết tải xuống tệp nhị phân Blob và tự thu hồi bộ nhớ sau 10 giây */
 function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -123,6 +143,11 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+// ============================================================================
+// PHẦN 2: CHUYỂN ĐỔI BÁO CÁO KỸ THUẬT MARKDOWN SANG FILE WORD
+// ============================================================================
+
+/** Đọc tài liệu BAO_CAO_HE_THONG_FOCUSCHANGE_AI.md và xuất thành tệp .docx hoàn chỉnh */
 export async function exportSystemReportToWord(): Promise<void> {
   const lines = systemReportMd.replace(/\r\n/g, '\n').split('\n');
   const children: (Paragraph | Table)[] = [];
@@ -158,7 +183,7 @@ export async function exportSystemReportToWord(): Promise<void> {
       continue;
     }
 
-    // Fenced code block
+    // Khối mã nguồn được bọc bởi dấu ```
     if (trimmed.startsWith('```')) {
       const codeLines: string[] = [];
       i++;
@@ -166,7 +191,7 @@ export async function exportSystemReportToWord(): Promise<void> {
         codeLines.push(lines[i]);
         i++;
       }
-      i++; // skip closing ```
+      i++; // bỏ qua dòng đóng ```
       children.push(
         new Table({
           width: { size: 100, type: WidthType.PERCENTAGE },
@@ -206,7 +231,7 @@ export async function exportSystemReportToWord(): Promise<void> {
       continue;
     }
 
-    // Markdown table
+    // Bảng biểu Markdown | ... |
     if (trimmed.startsWith('|') && i + 1 < lines.length && /^\|[\s:-|]+\|$/.test(lines[i + 1].trim())) {
       const parseCells = (row: string) =>
         row
@@ -423,6 +448,11 @@ export async function exportSystemReportToWord(): Promise<void> {
   triggerBlobDownload(blob, 'BAO_CAO_HE_THONG_FOCUSCHANGE_AI.docx');
 }
 
+// ============================================================================
+// PHẦN 3: XUẤT BÁO CÁO TẬP TRUNG / PHIẾU NHẬN XÉT & LỊCH SỬ DỰ ÁN RA WORD
+// ============================================================================
+
+/** Tạo và tải xuống báo cáo tổng hợp tập trung hoặc phiếu nhận xét thói quen cá nhân (.docx) */
 export async function exportReportToWord(params: {
   lang: 'vi' | 'en';
   className: string;
@@ -758,4 +788,11 @@ export async function exportReportToWord(params: {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+/** Tạo và tải xuống tệp Word tổng hợp lịch sử thay đổi dự án theo ngày tháng */
+export async function exportChangelogToWord(): Promise<void> {
+  const doc = buildChangelogDocument();
+  const blob = await Packer.toBlob(doc);
+  triggerBlobDownload(blob, 'LICH_SU_THAY_DOI_DU_AN.docx');
 }

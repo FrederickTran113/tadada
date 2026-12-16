@@ -1,3 +1,16 @@
+/**
+ * TỆP: src/components/CameraView.tsx
+ * VAI TRÒ: Màn hình Camera AI thời gian thực — mở webcam tức thì hoặc chạy mô phỏng đa khuôn mặt,
+ *          khóa danh tính 1-1, chấm điểm sinh trắc học SEI và phát hiện vật thể 3 vùng (Tay · Mặt · Bàn học).
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Kiểu dữ liệu giao tiếp & trạng thái theo dõi nội bộ
+ *   - PHẦN 2: Bộ theo dõi hành vi, cắt vùng ROI & đánh giá ngữ cảnh vật thể
+ *   - PHẦN 3: Thành phần CameraView — trạng thái, đồng bộ vật thể & lưu phiên đo
+ *   - PHẦN 4: Vòng lặp xử lý khung hình — khóa mặt 1-1, chấm điểm & quy tắc vật thể
+ *   - PHẦN 5: Khởi động webcam, chế độ mô phỏng, phím tắt & khẩu lệnh giọng nói
+ *   - PHẦN 6: Giao diện hiển thị thanh điều khiển, khung hình Camera & cột HUD
+ */
+
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FaceLandmarker,
@@ -6,13 +19,17 @@ import {
   ObjectDetector,
 } from '@mediapipe/tasks-vision';
 import {
+  AlertTriangle,
   Bell,
   Camera,
   Check,
   Edit3,
   FlipHorizontal,
+  MessageSquare,
   Mic,
   MicOff,
+  Phone,
+  PhoneCall,
   Play,
   Plus,
   RefreshCw,
@@ -36,6 +53,11 @@ import {
   createVideoObjectDetectorSafe,
 } from '../lib/aiModelRegistry';
 import { createAdaptiveBudgetState, updateAdaptiveBudget } from '../lib/adaptiveFrameBudget';
+import {
+  TIC_EMERGENCY_CALL_NUMBER,
+  buildTelActionUri,
+  type TicDispatchResult,
+} from '../lib/ticDispatch';
 import {
   classifyObjectInteractionZone,
   computeDeskZones,
@@ -66,7 +88,12 @@ import type {
 } from '../types';
 import { CONTEXT_LABELS, SENSITIVITY_NAMES, tr } from '../lib/i18n';
 import { buildInteractionSignature, evaluateObjectContextWithBot } from '../lib/backgroundBot';
-import { playAlertBeep } from '../lib/storageClient';
+import {
+  isValidPhoneNumberInput,
+  PHONE_NUMBER_MAX_LENGTH,
+  playAlertBeep,
+  sanitizePhoneNumber,
+} from '../lib/storageClient';
 import {
   PEN_OR_PHONE_CONFUSABLE_COCO_CATEGORIES,
   STUDY_TOOL_CATEGORIES,
@@ -122,8 +149,22 @@ import {
   type PersistentSpatialTrack,
   type YawnTrackerState,
 } from '../lib/visionEngine';
+import {
+  TIC_SIGN_CATALOG,
+  createTicTracker,
+  evaluateFacialTicFrame,
+  extractFacialBlendshapeSnapshot,
+  generateSimulatedTicBlendshapes,
+  type FacialBlendshapeSnapshot,
+  type TicTrackerState,
+} from '../lib/ticDetector';
 import { GlassButton, GlassCard } from './GlassTouch';
 
+// ============================================================================
+// PHẦN 1: KIỂU DỮ LIỆU GIAO TIẾP & TRẠNG THÁI THEO DÕI NỘI BỘ
+// ============================================================================
+
+// Mục 1.1: Kiểu dữ liệu đầu ra phiên đo, mẫu timeline và phán quyết vật thể từ Bot
 export interface MultiCommitItem {
   session: MeasurementSession;
   latestStreak: number;
@@ -156,7 +197,7 @@ interface CameraViewProps {
   selectedStudentId: string;
   botObjectVerdicts?: Record<string, BotLiveObjectVerdict>;
   onSelectStudent: (id: string) => void;
-  onAddStudent: (name: string) => Promise<StudentProfile>;
+  onAddStudent: (name: string, phoneNumber?: string) => Promise<StudentProfile>;
   onAutoRegisterPerson: (suggestedName: string, faceSignatures: number[][]) => Promise<StudentProfile>;
   onRenameStudent: (studentId: string, nextName: string) => Promise<void>;
   onSaveFaceSignatures: (studentId: string, signatures: number[][]) => Promise<void>;
@@ -173,6 +214,13 @@ interface CameraViewProps {
     labelVi: string,
     confidence: number
   ) => Promise<void>;
+  onTriggerTicAlert?: (
+    student: StudentProfile | null,
+    studentName: string,
+    messageVi: string,
+    sei: number
+  ) => Promise<void>;
+  ticDispatchStatus?: TicDispatchResult | null;
   onUpsertObjectDetection?: (payload: {
     id: string;
     category: string;
@@ -193,6 +241,7 @@ interface CameraViewProps {
   onLiveObjectsChange?: (objects: LiveDetectedObject[]) => void;
 }
 
+// Mục 1.2: Kiểu trạng thái bộ tích lũy theo dõi từng khuôn mặt & hàng chờ đăng ký mới
 interface FaceAccumulator {
   key: string;
   studentId: string | null;
@@ -215,6 +264,7 @@ interface FaceAccumulator {
   headDown: HeadDownTrackerState;
   lookAway: LookAwayTrackerState;
   blinkIrregularity: BlinkIrregularityTrackerState;
+  tic: TicTrackerState;
   headPoseSmooth?: { yaw: number; pitch: number; roll: number } | null;
   samples: { sei: number; ear: number; mar: number; bpm: number; perclos: number; dist: number; ts: number }[];
 }
@@ -241,6 +291,11 @@ interface PendingFaceSlot {
   acc: FaceAccumulator;
 }
 
+// ============================================================================
+// PHẦN 2: BỘ THEO DÕI HÀNH VI, CẮT VÙNG ROI & ĐÁNH GIÁ NGỮ CẢNH VẬT THỂ
+// ============================================================================
+
+// Tập mã cảnh báo tổng hợp dùng để ghi nhận sự kiện mất tập trung theo chu kỳ
 const AGGREGATE_DISTRACT_CODES = new Set(['DROWSY', 'LOOK_AWAY', 'VISUAL_DRIFT', 'PERCLOS_HIGH', 'LOW_VS_PERSONAL']);
 
 function createYawnTracker(): YawnTrackerState {
@@ -270,10 +325,11 @@ function createHeadDownTracker(): HeadDownTrackerState {
   };
 }
 
-// ROI geometry & hand/face gating helpers are imported from ../lib/roiHelpers
+// Mục 2.1: Các hàm hình học ROI và lọc vùng tay/mặt được nhập từ ../lib/roiHelpers
 
 let roiCropCanvas: HTMLCanvasElement | null = null;
 
+// Cắt ảnh vùng ROI chuẩn hóa (tối đa 192px) từ video để gửi Bot/Gemini kiểm tra chi tiết khi cần
 function captureNormalizedRoiCrop(
   videoEl: HTMLVideoElement | null,
   bbox: { x: number; y: number; width: number; height: number }
@@ -311,6 +367,7 @@ function captureNormalizedRoiCrop(
   }
 }
 
+// Mục 2.2: Gắn ngữ cảnh tương tác (tay, mặt, hướng nhìn) và áp dụng phán quyết Bot cho vật thể
 function applyBotContextToLiveObjects(
   objects: LiveDetectedObject[],
   faces: LandmarkPoint[][],
@@ -458,6 +515,10 @@ function applyBotContextToLiveObjects(
   });
 }
 
+// ============================================================================
+// PHẦN 3: THÀNH PHẦN CAMERAVIEW — TRẠNG THÁI, ĐỒNG BỘ VẬT THỂ & LƯU PHIÊN ĐO
+// ============================================================================
+
 export function CameraView({
   storage,
   selectedStudentId,
@@ -470,6 +531,8 @@ export function CameraView({
   onEnrichFaceSignature,
   onTriggerFiveEpisodeAlert,
   onTriggerObjectDistractionAlert,
+  onTriggerTicAlert,
+  ticDispatchStatus,
   onUpsertObjectDetection,
   onMarkObjectsExited,
   onCommitMultiSessions,
@@ -509,7 +572,7 @@ export function CameraView({
   const [devices, setDevices] = useState<{ deviceId: string; label: string }[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
 
-  // Toggles (shortcuts F, Y, O, G, H, N, V)
+  // Mục 3.1: Các cờ bật/tắt lớp phủ trên khung hình (phím tắt F, Y, O, G, H, N, V)
   const [showBox, setShowBox] = useState(false);
   const [showPersonBox, setShowPersonBox] = useState(true);
   const [showObjects, setShowObjects] = useState(true);
@@ -518,24 +581,26 @@ export function CameraView({
   const [hideColumn, setHideColumn] = useState(false);
   const [activeFaceIdx, setActiveFaceIdx] = useState(0);
 
-  // Per-track manual overrides (keyed by persistent trackId, NOT raw array index)
+  // Gán thủ công danh tính theo trackId bền vững (không dùng chỉ số mảng thô)
   const [trackAssignments, setTrackAssignments] = useState<Record<string, string>>({});
 
-  // Inline rename for auto-registered or existing live people
+  // Trạng thái đổi tên trực tiếp cho hồ sơ tự động đăng ký hoặc hồ sơ đang đo
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
-  // Inline Add Person modal (no window.prompt)
+  // Hộp thoại thêm người mới (không dùng window.prompt)
   const [showAddModal, setShowAddModal] = useState(false);
   const [newPersonName, setNewPersonName] = useState('');
+  const [newPersonPhone, setNewPersonPhone] = useState('');
+  const [newPersonError, setNewPersonError] = useState('');
   const [addingPerson, setAddingPerson] = useState(false);
 
-  // Roll Call & Measured Count
+  // Điểm danh sĩ số & số khuôn mặt thực tế đang đo
   const [rollCallOn, setRollCallOn] = useState(false);
   const [rollCallExpected, setRollCallExpected] = useState(1);
   const [measuredCount, setMeasuredCount] = useState(0);
 
-  // Live metrics, objects & history
+  // Mục 3.2: Chỉ số sinh trắc học trực tiếp, vật thể nhận diện & cấu hình mô phỏng
   const [liveList, setLiveList] = useState<LiveFaceMetrics[]>([]);
   const [liveObjects, setLiveObjects] = useState<LiveDetectedObject[]>([]);
   const [simProps, setSimProps] = useState<{
@@ -544,6 +609,7 @@ export function CameraView({
     toy: boolean;
     beauty: boolean;
     headDown: boolean;
+    tic: boolean;
     book: boolean;
     pen: boolean;
     laptop: boolean;
@@ -553,6 +619,7 @@ export function CameraView({
     toy: false,
     beauty: false,
     headDown: false,
+    tic: false,
     book: true,
     pen: true,
     laptop: true,
@@ -563,7 +630,7 @@ export function CameraView({
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
 
-  // Face learning (4s)
+  // Học mẫu khuôn mặt thủ công trong 4 giây
   const [learningState, setLearningState] = useState<{ active: boolean; got: number; target: number }>({
     active: false,
     got: 0,
@@ -572,12 +639,12 @@ export function CameraView({
   const learningSamplesRef = useRef<number[][]>([]);
   const learningEndRef = useRef<number>(0);
 
-  // Voice commands
+  // Nhận diện khẩu lệnh giọng nói chọn ngữ cảnh lớp học
   const [listeningVoice, setListeningVoice] = useState(false);
   const [lastHeardVoice, setLastHeardVoice] = useState('');
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
-  // Per-person strict 1-to-1 accumulators & persistent spatial tracks
+  // Mục 3.3: Bộ tích lũy 1-1 theo từng người & biến tham chiếu giữ trạng thái thời gian thực
   const startedAtRef = useRef<string>('');
   const calibrationFramesRef = useRef<number>(0);
   const fpsTimestampsRef = useRef<number[]>([]);
@@ -621,8 +688,10 @@ export function CameraView({
   const pendingSlotsRef = useRef<PendingFaceSlot[]>([]);
   const recentCreatedRef = useRef<{ student: StudentProfile; sig: number[]; at: number }[]>([]);
   const autoSeqRef = useRef<number>(1);
+  const simTicFastForwardMsRef = useRef<number>(0);
   const [distractionBanner, setDistractionBanner] = useState<string>('');
   const [distractorObjectBanner, setDistractorObjectBanner] = useState<string>('');
+  const [ticYellowBanner, setTicYellowBanner] = useState<string>('');
 
   const propsRef = useRef({
     storage,
@@ -663,12 +732,13 @@ export function CameraView({
     onLiveSeiChange(primaryMetric ? primaryMetric.sei : null, mode !== 'idle');
   }, [primaryMetric, mode, onLiveSeiChange]);
 
+  // Mục 3.4: Đồng bộ trạng thái vật thể xuất hiện/rời khung hình lên Storage
   const syncDetectedObjectsState = useCallback(
     (detected: LiveDetectedObject[], now: number, studentName?: string) => {
       const tracker = activeObjectTrackerRef.current;
       const currentClassContext = propsRef.current.storage.classContext;
 
-      // Deduplicate by object key within same frame (keep highest confidence)
+      // Loại bỏ vật thể trùng khóa trong cùng khung hình (giữ độ tin cậy cao nhất)
       const bestPerKey = new Map<string, LiveDetectedObject>();
       for (const d of detected) {
         const prev = bestPerKey.get(d.key);
@@ -757,7 +827,7 @@ export function CameraView({
         }
       }
 
-      // Check exited objects (1.6s hysteresis so 1-2 missed frames don't flicker)
+      // Kiểm tra vật thể đã rời khung hình (độ trễ 1,6 giây để tránh nhấp nháy khi rớt 1-2 khung)
       const exitedKeys: string[] = [];
       for (const [key, info] of tracker.entries()) {
         if (!bestPerKey.has(key) && now - info.lastSeenMs >= 1600) {
@@ -774,6 +844,7 @@ export function CameraView({
     [onMarkObjectsExited, onUpsertObjectDetection]
   );
 
+  // Mục 3.5: Tổng hợp phiên đo đa người, lưu mốc nhanh và dừng camera/mô phỏng
   const buildCommitItems = useCallback((resetSamplesAfter: boolean): MultiCommitItem[] => {
     const currentMode = propsRef.current.mode;
     const stSnapshot = propsRef.current.storage;
@@ -900,7 +971,7 @@ export function CameraView({
         videoRef.current.srcObject = null;
       }
 
-      // Mark any live objects in frame as exited in Cloud Storage
+      // Đánh dấu mọi vật thể còn trong khung là đã rời khung hình trên Cloud Storage
       const remainingObjKeys = Array.from(activeObjectTrackerRef.current.keys());
       activeObjectTrackerRef.current.clear();
       distractorHoldRef.current.clear();
@@ -946,6 +1017,7 @@ export function CameraView({
       pendingSlotsRef.current = [];
       recentCreatedRef.current = [];
       calibrationFramesRef.current = 0;
+      simTicFastForwardMsRef.current = 0;
       setMeasuredCount(0);
       setLearningState({ active: false, got: 0, target: 14 });
       setLiveList([]);
@@ -958,21 +1030,26 @@ export function CameraView({
     return () => {
       cancelAnimationFrame(rafRef.current);
       if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
-      // Shared MediaPipe VIDEO singletons in aiModelRegistry stay cached across view switches
+      // Các thực thể MediaPipe VIDEO dùng chung trong aiModelRegistry vẫn được giữ cache khi chuyển màn hình
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
         } catch {
-          // ignore
+          // Bỏ qua lỗi khi dừng nhận diện giọng nói lúc dọn dẹp
         }
       }
     };
   }, []);
 
+  // ============================================================================
+  // PHẦN 4: VÒNG LẶP XỬ LÝ KHUNG HÌNH — KHÓA MẶT 1-1, CHẤM ĐIỂM & QUY TẮC VẬT THỂ
+  // ============================================================================
+
   const processFrameLandmarks = useCallback(
     (
       faces: LandmarkPoint[][],
       jawOpenScores: (number | null)[],
+      blendshapeSnapshots: (FacialBlendshapeSnapshot | null)[],
       detectedObjects: LiveDetectedObject[],
       width: number,
       height: number,
@@ -1002,7 +1079,7 @@ export function CameraView({
       const elapsedMin = Math.max(0.15, (now - new Date(startedAtRef.current || now).getTime()) / 60000);
       const shouldEnrollNew = st.settings.camera.autoEnrollNew ?? true;
 
-      // Merge Firestore students with any locally just-created profiles not yet echoed by snapshot
+      // Hợp nhất danh sách học sinh từ Firestore với các hồ sơ vừa tạo cục bộ chưa kịp phản hồi
       recentCreatedRef.current = recentCreatedRef.current.filter(
         (r) => Date.now() - r.at < 15000 && !st.students.some((s) => s.id === r.student.id)
       );
@@ -1011,7 +1088,7 @@ export function CameraView({
         ...recentCreatedRef.current.map((r) => r.student),
       ];
 
-      // Purge resolved pending slots once confirmed in st.students
+      // Xóa các khe chờ tạm khi hồ sơ tương ứng đã được xác nhận trong st.students
       pendingSlotsRef.current = pendingSlotsRef.current.filter((slot) => {
         if (slot.resolvedStudent && st.students.some((s) => s.id === slot.resolvedStudent?.id)) {
           return false;
@@ -1019,7 +1096,7 @@ export function CameraView({
         return true;
       });
 
-      // 1. Assign persistent spatial Track IDs + update 3-zone spatial anchors
+      // Mục 4.1: Gán Track ID không gian bền vững & cập nhật 3 vùng neo không gian (Tay · Mặt · Bàn học)
       latestFaceZonesRef.current = computeFaceZones(faces);
       latestDeskZonesRef.current = computeDeskZones(latestFaceZonesRef.current);
       const { faceTrackIds, bounds, sigs } = matchFacesToPersistentTracks({
@@ -1029,7 +1106,7 @@ export function CameraView({
         nextTrackIdFn: () => `trk_${trackSeqRef.current++}`,
       });
 
-      // 2. Handle manual 4s face re-calibration if requested
+      // Mục 4.2: Xử lý học lại mẫu khuôn mặt thủ công trong 4 giây khi người dùng kích hoạt
       const learnIdx = Math.min(activeIdx, Math.max(0, faces.length - 1));
       const learnFacePts = faces[learnIdx] || faces[0];
       const learnTrackId = faceTrackIds[learnIdx] || '';
@@ -1068,7 +1145,7 @@ export function CameraView({
         lastSampleSecRef.current = now;
       }
 
-      // 3. STRICT 1-TO-1 GLOBAL FACE ASSIGNMENT — ZERO DUPLICATES, ZERO SWAPPING
+      // Mục 4.3: Gán danh tính khuôn mặt toàn cục 1-1 nghiêm ngặt — không trùng lặp, không tráo tên
       const baseAssignments = assignFacesOneToOne({
         faces,
         faceTrackIds,
@@ -1123,6 +1200,7 @@ export function CameraView({
           headDown: createHeadDownTracker(),
           lookAway: { turnedSinceMs: null, lastTurnedAtMs: 0, latched: false, cooldownUntilMs: 0 },
           blinkIrregularity: { unusualSinceMs: null, lastUnusualAtMs: 0, latched: false, cooldownUntilMs: 0 },
+          tic: createTicTracker(),
           headPoseSmooth: null,
           samples: [],
         });
@@ -1150,7 +1228,7 @@ export function CameraView({
             lastSig: sig,
           });
 
-          // Gently enrich existing student profile with diverse angles (1 person = 1 enriched profile, max 14 samples)
+          // Bổ sung dần góc mặt đa dạng cho hồ sơ hiện có (1 người = 1 hồ sơ giàu mẫu, tối đa 14 mẫu)
           if (
             onEnrichFaceSignature &&
             sig &&
@@ -1164,7 +1242,7 @@ export function CameraView({
             void onEnrichFaceSignature(matchedStudent.id, sig);
           }
         } else {
-          // Unrecognized face: bind to persistent track slot and strictly verify uniqueness before registering
+          // Khuôn mặt chưa nhận ra: gắn vào khe theo dõi bền vững và kiểm tra tính duy nhất trước khi tạo hồ sơ mới
           let slot: PendingFaceSlot | null = null;
           let bestSlotDist = Infinity;
           for (const candidate of pendingSlotsRef.current) {
@@ -1256,13 +1334,13 @@ export function CameraView({
               if (slot.sigs.length >= 8) {
                 const centroid = computeCentroidSignature(slot.sigs) || sig;
 
-                // Anti-duplicate guard 1: check against ALL stored profiles in Storage
+                // Lớp bảo vệ chống trùng 1: kiểm tra toàn bộ hồ sơ đã lưu trong Storage
                 const existingMatch = findAnyMatchingStudent(centroid, combinedStudents, 0.175);
-                // Anti-duplicate guard 2: check against just-created profiles in recentCreatedRef
+                // Lớp bảo vệ chống trùng 2: kiểm tra các hồ sơ vừa tạo trong recentCreatedRef
                 const recentMatch = recentCreatedRef.current.find(
                   (r) => computeSignatureDistance(centroid, r.sig) <= 0.175
                 );
-                // Anti-duplicate guard 3: check against concurrently resolved neighbor slots
+                // Lớp bảo vệ chống trùng 3: kiểm tra các khe hàng xóm vừa được xác định danh tính song song
                 const siblingSlotMatch = pendingSlotsRef.current.find(
                   (other) =>
                     other !== slot &&
@@ -1288,7 +1366,7 @@ export function CameraView({
                     activeAcc.identitySource = 'face';
                     perFaceRef.current[matchedStudent.id] = activeAcc;
                   } else {
-                    // Already assigned to another face in frame -> keep scanning without creating duplicate
+                    // Hồ sơ này đã gán cho khuôn mặt khác trong cùng khung hình -> tiếp tục quét, không tạo trùng
                     slot.sigs = slot.sigs.slice(-5);
                   }
                 } else {
@@ -1339,7 +1417,7 @@ export function CameraView({
           }
         }
 
-        // 4. Evaluate Mouth / Yawn 0.6s hold state machine per track
+        // Mục 4.4: Đánh giá bộ đếm mở miệng/ngáp (giữ 0,6 giây / 7 giây) cho từng người
         const rawMar = computeMar(pts);
         const yawnEval = evaluateYawnHold({
           tracker: activeAcc.yawn,
@@ -1394,7 +1472,7 @@ export function CameraView({
           context: st.classContext,
         });
 
-        // Smooth 3D head pose lightly via EMA per track so transient 1-frame noise does not jitter angles
+        // Làm mượt góc xoay đầu 3D bằng EMA cho từng người để nhiễu 1 khung không làm giật góc
         const rawPose = computeHeadPose(pts);
         const prevPose = activeAcc.headPoseSmooth;
         const smoothPose = prevPose
@@ -1414,7 +1492,7 @@ export function CameraView({
           now,
         });
 
-        // 5. Biometric preview using calibrated 3D pose & timers
+        // Mục 4.5: Chấm điểm sinh trắc học sơ bộ & toàn diện bằng góc đầu 3D và bộ đếm thời gian
         const quickPreview = scoreFaceMetrics({
           faceIndex: idx,
           trackId,
@@ -1508,13 +1586,13 @@ export function CameraView({
           studyObjectsInFrame: activeStudyObjectsInFrame,
         });
 
-        // Yawn >= 7s fires as 1 episode
+        // Ngáp >= 7 giây tính 1 lần mất tập trung
         if (yawnEval.yawnTriggered && scored.calibrated) {
           recordDistractionEpisode('YAWN', 'Ngáp kéo dài (>= 7 giây) — 1 lần mất tập trung', scored.sei);
           activeAcc.distractActive = true;
         }
 
-        // Head bowed down > 3 minutes (during lecture/qa, >= ~35°) fires as 1 episode
+        // Cúi đầu > 3 phút (trong giờ giảng/hỏi đáp, >= ~35°) tính 1 lần mất tập trung
         if (headDownEval.headDownTriggered && scored.calibrated) {
           recordDistractionEpisode(
             'HEAD_DOWN',
@@ -1525,13 +1603,13 @@ export function CameraView({
           activeAcc.distractActive = true;
         }
 
-        // Continuous eye closure >= 2 minutes fires as sleeping/drowsy
+        // Nhắm mắt liên tục >= 2 phút ghi nhận buồn ngủ/ngủ gật
         if (eyeClosureEval.drowsyTriggered && scored.calibrated) {
           recordDistractionEpisode('DROWSY', 'Nhắm mắt liên tục >= 2 phút — ngủ gật', scored.sei);
           activeAcc.distractActive = true;
         }
 
-        // Look away >= 45s (> ~35° yaw) fires 1 episode
+        // Quay mặt đi hướng khác >= 45 giây (> ~35° yaw) tính 1 lần mất tập trung
         if (lookAwayEval.lookAwayTriggered && scored.calibrated) {
           recordDistractionEpisode(
             'LOOK_AWAY',
@@ -1541,10 +1619,34 @@ export function CameraView({
           activeAcc.distractActive = true;
         }
 
-        // Blink / PERCLOS frequency irregularity over 3.0s fires 1 episode
+        // Tần suất chớp mắt / PERCLOS bất thường quá 3,0 giây tính 1 lần mất tập trung
         if (blinkIrregEval.irregularityTriggered && scored.calibrated) {
           recordDistractionEpisode('PERCLOS_HIGH', 'Tần suất chớp mắt bất thường trong 3.0 giây — mất tập trung', scored.sei);
           activeAcc.distractActive = true;
+        }
+
+        // Mục 4.5b: Theo dõi 9 dấu hiệu bệnh Tic ở khuôn mặt trong cửa sổ 4–5 phút
+        const ticEval = evaluateFacialTicFrame({
+          tracker: activeAcc.tic,
+          pts,
+          blendshapes: blendshapeSnapshots[idx] ?? null,
+          earAvg: scored.earAvg,
+          mar: rawMar,
+          gazeH: scored.gazeH,
+          gazeV: scored.gazeV,
+          isSustainedYawning: yawnEval.isYawningNow || yawnEval.yawnHoldMs >= 1600,
+          isSustainedEyeClosed: eyeClosureEval.closedHoldMs >= 1500,
+          isSustainedLookAway: lookAwayEval.lookAwayHoldMs >= 1500,
+          now,
+        });
+        if (ticEval.justTriggeredAlert && ticEval.yellowAlertMessageVi) {
+          const personLabel = matchedStudent?.name || activeAcc.studentName;
+          const fullTicBanner = `${personLabel}: ${ticEval.yellowAlertMessageVi}`;
+          setTicYellowBanner(fullTicBanner);
+          if (st.settings.soundEnabled) playAlertBeep(2);
+          if (onTriggerTicAlert) {
+            void onTriggerTicAlert(matchedStudent, personLabel, ticEval.yellowAlertMessageVi, scored.sei);
+          }
         }
 
         if (shouldSampleThisTick) {
@@ -1583,12 +1685,21 @@ export function CameraView({
           jawOpenScore: yawnEval.jawOpenScore,
           headDownHoldMs: headDownEval.headDownHoldMs,
           lookAwayHoldMs: lookAwayEval.lookAwayHoldMs,
+          ticStatus: {
+            alertActive: ticEval.alertActive,
+            burstCount: ticEval.burstCount,
+            activeMinuteBuckets: ticEval.activeMinuteBuckets,
+            windowElapsedMs: ticEval.windowElapsedMs,
+            recentSignsVi: ticEval.recentSigns.map((s) => TIC_SIGN_CATALOG[s].shortVi).join(', '),
+            windowSignsVi: ticEval.signsSummaryVi,
+            messageVi: ticEval.yellowAlertMessageVi,
+          },
         };
       });
 
       prevTracksRef.current = nextTracks;
 
-      // 6. Background Bot Contextual Object Evaluation & 2-Second Distractor Rule
+      // Mục 4.6: Đánh giá vật thể theo ngữ cảnh Bot nền & quy tắc giữ vật gây xao nhãng >= 2 giây
       const contextualObjects = applyBotContextToLiveObjects(
         detectedObjects,
         faces,
@@ -1640,7 +1751,7 @@ export function CameraView({
           entry.maxConf = Math.max(entry.maxConf, obj.confidence);
         }
 
-        // If 10s continuous-hold cooldown elapsed, start a fresh 2s window
+        // Sau khi hết thời gian chờ 10 giây khi vẫn giữ vật, bắt đầu chu kỳ 2 giây mới
         if (entry.latched && now >= entry.cooldownUntilMs) {
           entry.latched = false;
           entry.firstSeenMs = now;
@@ -1720,21 +1831,21 @@ export function CameraView({
         };
       });
 
-      // Reset hold timers if distractor left frame for >= 1.2s
+      // Đặt lại bộ đếm giữ vật nếu vật gây xao nhãng đã rời khung hình >= 1,2 giây
       for (const [key, entry] of holdMap.entries()) {
         if (!seenDistractorKeys.has(key) && now - entry.lastSeenMs >= 1200) {
           holdMap.delete(key);
         }
       }
 
-      // Sync object appearances with Cloud Firestore Storage & Gemini Contextual Prompt
+      // Đồng bộ trạng thái vật thể với Cloud Firestore Storage & bộ phân tích ngữ cảnh Gemini
       syncDetectedObjectsState(
         enrichedObjects,
         now,
         primaryAssignedStudent?.name || metricsList[primaryIdx]?.studentName
       );
 
-      // Throttle heavy React state re-renders to ~4Hz (250ms), keeping canvas overlay at full 60FPS
+      // Giảm tần suất cập nhật React state nặng xuống ~4Hz (250ms), giữ lớp phủ Canvas chạy mượt 60FPS
       const faceCountChanged = metricsList.length !== lastFaceCountUiRef.current;
       if (justTriggeredDistractor || faceCountChanged || now - lastUiSyncRef.current >= 250) {
         lastUiSyncRef.current = now;
@@ -1810,10 +1921,16 @@ export function CameraView({
       onSaveFaceSignatures,
       onTriggerFiveEpisodeAlert,
       onTriggerObjectDistractionAlert,
+      onTriggerTicAlert,
       syncDetectedObjectsState,
     ]
   );
 
+  // ============================================================================
+  // PHẦN 5: KHỞI ĐỘNG WEBCAM, MÔ PHỎNG ĐA NGƯỜI, PHÍM TẮT & GIỌNG NÓI
+  // ============================================================================
+
+  // Mục 5.1: Mở camera tức thì, nạp AI nền và chạy vòng lặp suy luận thích ứng
   const startWebcam = async (overrideDeviceId?: string, overrideFacing?: 'user' | 'environment') => {
     await stopAll(false);
     setLoadingModel(true);
@@ -1869,7 +1986,7 @@ export function CameraView({
       setDistractionBanner('');
       setDistractorObjectBanner('');
 
-      // Show live camera feed immediately while AI attaches from background cache / parallel loaders
+      // Hiển thị khung hình camera ngay lập tức trong khi các mô hình AI được nạp từ cache / chạy nền song song
       setMode('webcam');
       setLoadingModel(false);
 
@@ -1943,7 +2060,7 @@ export function CameraView({
           let brightness = lastBrightnessValRef.current;
           let sharpness = lastSharpnessValRef.current;
           const probe = probeCanvasRef.current;
-          // Throttle expensive getImageData pixel scan to 2 Hz (every 500ms)
+          // Giảm tần suất quét pixel getImageData xuống 2Hz (mỗi 500ms) để tiết kiệm CPU
           if (probe && now - lastBrightnessProbeRef.current >= 500) {
             lastBrightnessProbeRef.current = now;
             probe.width = 160;
@@ -1963,7 +2080,7 @@ export function CameraView({
             }
           }
 
-          // Adaptive FPS pacing for HandLandmarker + ROI Surface/Pen/Classifier so FaceLandmarker stays ultra-smooth
+          // Điều tiết FPS thích ứng cho HandLandmarker + phân tích bề mặt ROI/bút/ImageNet để FaceLandmarker luôn mượt
           if (now - lastHandStudyRunRef.current >= adaptiveBudgetRef.current.handIntervalMs) {
             lastHandStudyRunRef.current = now;
             if (handLandmarkerRef.current) {
@@ -1971,7 +2088,7 @@ export function CameraView({
                 const handRes = handLandmarkerRef.current.detectForVideo(v, now);
                 latestHandBoxesRef.current = computeHandGripRegions(handRes.landmarks || []);
               } catch {
-                // Skip hand frame error
+                // Bỏ qua lỗi nhận diện bàn tay ở khung hình hiện tại
               }
             }
 
@@ -2002,7 +2119,7 @@ export function CameraView({
                   const maxPhoneSurface = Math.max(surface.backScore, surface.frontScore);
                   const nonSkinSurface = (surface.skinRatio ?? 0) < 0.42;
 
-                  // Dedicated Pen / Pencil grip check before device heuristics
+                  // Kiểm tra chuyên biệt bút mực/bút chì ở vùng tay cầm trước các heuristic thiết bị
                   if (
                     penSignal &&
                     penSignal.detected &&
@@ -2034,7 +2151,7 @@ export function CameraView({
                     break;
                   }
 
-                  // Rubik's Cube (Đồ chơi) in hand ROI (triggers 2s distraction alert)
+                  // Phát hiện khối Rubik (Đồ chơi) trong vùng ROI bàn tay (kích hoạt cảnh báo mất tập trung sau 2 giây)
                   if (
                     !probeRoi.isWristProbe &&
                     nonSkinSurface &&
@@ -2064,7 +2181,7 @@ export function CameraView({
                     break;
                   }
 
-                  // Fine-grained calculator guard: requires physical keypad + non-skin body
+                  // Bộ lọc máy tính cầm tay chi tiết: yêu cầu có lưới phím vật lý và bề mặt không phải da người
                   if (
                     !probeRoi.isWristProbe &&
                     !isHardStationery &&
@@ -2199,12 +2316,12 @@ export function CameraView({
                     });
                   }
                 } catch {
-                  // Ignore hand classification error
+                  // Bỏ qua lỗi phân loại vật thể ở vùng tay
                 }
               }
             }
 
-            // Probe active student Face/Head zones ONLY for worn/ear-adjacent items (never surface-probe bare face as calculator/rubik)
+            // Thăm dò vùng mặt/đầu CHỈ cho phụ kiện đeo hoặc vật sát tai (không nhận diện da mặt thành máy tính/Rubik)
             if (imageClassifierRef.current && latestFaceZonesRef.current.length > 0) {
               const faceZones = latestFaceZonesRef.current;
               const probeIdx = deskProbeCycleRef.current % faceZones.length;
@@ -2228,7 +2345,7 @@ export function CameraView({
                   const surface = analyzePhoneSurfaceSignals(v, fBox);
                   const maxPhoneSurface = Math.max(surface.backScore, surface.frontScore);
                   const isPhoneHit = uni.category === 'cell phone';
-                  // Only allow phone on face ROI when skin doesn't dominate AND phone evidence is strong
+                  // Chỉ chấp nhận điện thoại ở vùng mặt khi tỷ lệ da không chiếm ưu thế VÀ bằng chứng điện thoại đủ mạnh
                   if (!isPhoneHit || ((surface.skinRatio ?? 0) < 0.36 && (uni.score >= 0.42 || maxPhoneSurface >= 0.56))) {
                     const side = isPhoneHit ? surface.surfaceSide : undefined;
                     newCachedItems.push({
@@ -2255,7 +2372,7 @@ export function CameraView({
                   }
                 }
               } catch {
-                // Ignore face ROI probe error
+                // Bỏ qua lỗi thăm dò vùng ROI mặt
               }
             }
 
@@ -2269,7 +2386,7 @@ export function CameraView({
             }
           }
 
-          // Run ObjectDetector with 3-zone Hand + Face + Desk Study filtering & multi-frame confirmation
+          // Chạy ObjectDetector kết hợp lọc 3 vùng (Tay + Mặt + Bàn học) & xác thực đa khung hình
           if (objectDetectorRef.current && now - lastObjectRunRef.current >= adaptiveBudgetRef.current.objectIntervalMs) {
             lastObjectRunRef.current = now;
             try {
@@ -2296,11 +2413,11 @@ export function CameraView({
                   const rawTopScore = Number(det.categories[0]?.score || 0);
                   if (rawTopScore < 0.14 || rawTopCat === 'person') return null;
 
-                  // 3-zone spatial gate: Student Hand | Face Zone | Inferred Desk Study Zone
+                  // Cổng không gian 3 vùng: Tay học sinh | Vùng mặt | Vùng bàn học suy luận
                   const zone = classifyObjectInteractionZone(normBox, handBoxes, faceZones, deskZones);
                   if (!zone) return null;
 
-                  // Filter static room furniture on desk zone & enforce higher raw score threshold for desk clutter suppression
+                  // Loại bỏ đồ nội thất tĩnh ở vùng bàn & nâng ngưỡng điểm thô để giảm nhiễu trên mặt bàn
                   if (zone === 'desk') {
                     if (DESK_IGNORED_FURNITURE.has(rawTopCat)) return null;
                     if (rawTopScore < 0.22) return null;
@@ -2321,14 +2438,14 @@ export function CameraView({
                       });
                       imageNetCats = clsRes.classifications?.[0]?.categories;
                     } catch {
-                      // Fallback cleanly to COCO + surface + hand grip
+                      // Dự phòng sạch về kết hợp COCO + bề mặt + tay cầm
                     }
                   }
 
                   const phoneSurface = analyzePhoneSurfaceSignals(v, normBox);
                   const dominatedByFace = isBoxDominatedByFace(normBox, faceZones);
 
-                  // Reject boxes wrapping a student face itself (face is never a calculator/rubik/unknown device)
+                  // Loại bỏ hộp bao trùm chính khuôn mặt học sinh (khuôn mặt không thể là máy tính/Rubik/thiết bị lạ)
                   if (
                     dominatedByFace &&
                     !new Set(['glasses', 'headphones', 'wireless earbuds', 'cup', 'bottle']).has(rawTopCat) &&
@@ -2397,7 +2514,7 @@ export function CameraView({
                 .filter((x): x is LiveDetectedObject => x !== null)
                 .sort((a, b) => b.confidence - a.confidence);
 
-              // Merge live ImageNet / hand / face ROI detections while inside any valid interaction zone
+              // Gộp các vật thể từ ImageNet / ROI tay / ROI mặt còn nằm trong vùng tương tác hợp lệ
               const activeCached = cachedClassifierStudyRef.current
                 .filter(
                   (c) =>
@@ -2412,7 +2529,7 @@ export function CameraView({
                 }
               }
 
-              // Spatial NMS so overlapping boxes on the same physical item don't duplicate
+              // Lọc NMS không gian để các hộp chồng chéo lên cùng một vật không bị nhân đôi
               const deduped: LiveDetectedObject[] = [];
               for (const item of candidates) {
                 const overlaps = deduped.some((kept) => {
@@ -2434,7 +2551,7 @@ export function CameraView({
                 lang
               );
             } catch {
-              // Skip object frame error
+              // Bỏ qua lỗi phát hiện vật thể ở khung hình hiện tại
             }
           }
 
@@ -2444,14 +2561,14 @@ export function CameraView({
               const res = landmarkerRef.current.detectForVideo(v, now);
               const faces = (res.faceLandmarks || []) as LandmarkPoint[][];
               detectedFaceCount = faces.length;
-              const jawOpenScores = faces.map((_, i) => {
-                const cats = res.faceBlendshapes?.[i]?.categories;
-                const jaw = cats?.find((c) => c.categoryName === 'jawOpen');
-                return jaw ? jaw.score : null;
-              });
+              const blendshapeSnapshots = faces.map((_, i) =>
+                extractFacialBlendshapeSnapshot(res.faceBlendshapes?.[i]?.categories)
+              );
+              const jawOpenScores = blendshapeSnapshots.map((snap) => (snap ? snap.jawOpen : null));
               processFrameLandmarks(
                 faces,
                 jawOpenScores,
+                blendshapeSnapshots,
                 latestObjectsRef.current,
                 v.videoWidth,
                 v.videoHeight,
@@ -2460,7 +2577,7 @@ export function CameraView({
                 now
               );
             } catch {
-              // Skip failed frame
+              // Bỏ qua lỗi khung hình nhận diện khuôn mặt
             }
           }
           updateAdaptiveBudget(
@@ -2487,6 +2604,7 @@ export function CameraView({
     }
   };
 
+  // Mục 5.2: Khởi chạy chế độ mô phỏng nhiều người và đồ vật thử nghiệm
   const startSimulation = async () => {
     await stopAll(false);
     startedAtRef.current = new Date().toISOString();
@@ -2498,10 +2616,12 @@ export function CameraView({
     latestFaceZonesRef.current = [];
     smoothFaceOverlayRef.current = createFaceOverlaySmootherState();
     distractorHoldRef.current.clear();
+    simTicFastForwardMsRef.current = 0;
     setYoloReady(true);
     setSeiHistory([]);
     setDistractionBanner('');
     setDistractorObjectBanner('');
+    setTicYellowBanner('');
     setMode('simulation');
     setStatusMsg(
       tr(
@@ -2512,8 +2632,9 @@ export function CameraView({
     );
 
     const tick = () => {
-      const now = performance.now();
-      const tSec = now / 1000;
+      const simNow = performance.now() + simTicFastForwardMsRef.current;
+      const now = simNow;
+      const tSec = simNow / 1000;
       const count = propsRef.current.simFaceCount;
       const faces: LandmarkPoint[][] = [];
       for (let i = 0; i < count; i++) {
@@ -2599,22 +2720,26 @@ export function CameraView({
         latestObjectsRef.current = simObjs;
       }
 
+      const simBlendshapes = faces.map((_, i) =>
+        generateSimulatedTicBlendshapes(tSec, i, propsRef.current.simProps.tic)
+      );
       processFrameLandmarks(
         faces,
         faces.map(() => null),
+        simBlendshapes,
         latestObjectsRef.current,
         640,
         480,
         142,
         30,
-        now
+        simNow
       );
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
   };
 
-  // Keyboard shortcuts F, Y, O, G, H, N, V
+  // Mục 5.3: Phím tắt điều khiển lớp phủ (F, Y, O, G, H, N, V), học mặt & khẩu lệnh giọng nói
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if (ev.target && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test((ev.target as HTMLElement).tagName)) return;
@@ -2695,16 +2820,32 @@ export function CameraView({
   const handleSubmitNewPerson = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPersonName.trim() || addingPerson) return;
+    if (!isValidPhoneNumberInput(newPersonPhone)) {
+      setNewPersonError(
+        tr(
+          lang,
+          'Số điện thoại chỉ gồm chữ số, khoảng trắng, dấu +, (), -, . (tối đa 24 ký tự).',
+          'Phone number may contain digits, spaces, +, (), -, . (max 24 chars).'
+        )
+      );
+      return;
+    }
+    setNewPersonError('');
     setAddingPerson(true);
     try {
-      const created = await onAddStudent(newPersonName.trim());
+      const created = await onAddStudent(newPersonName.trim(), sanitizePhoneNumber(newPersonPhone));
       onSelectStudent(created.id);
       setNewPersonName('');
+      setNewPersonPhone('');
       setShowAddModal(false);
     } finally {
       setAddingPerson(false);
     }
   };
+
+  // ============================================================================
+  // PHẦN 6: HIỂN THỊ GIAO DIỆN CHÍNH — THANH ĐIỀU KHIỂN, KHUNG CAMERA & CỘT HUD
+  // ============================================================================
 
   const rollCallOk = liveList.length >= rollCallExpected;
   const mirroredCanvas = mode === 'simulation' || facingMode === 'user';
@@ -2713,7 +2854,7 @@ export function CameraView({
     <div className="space-y-5">
       <canvas ref={probeCanvasRef} className="hidden" />
 
-      {/* Top Session & Identity Control Console */}
+      {/* Mục 6.1: Thanh điều khiển phiên đo, chọn đối tượng và khóa danh tính 1-1 */}
       <GlassCard interactive={false} className="rounded-3xl p-4 sm:p-5">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -2853,7 +2994,7 @@ export function CameraView({
         </div>
       </GlassCard>
 
-      {/* Inline Add Person Modal */}
+      {/* Hộp thoại thêm người mới vào Storage */}
       {showAddModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm"
@@ -2883,9 +3024,29 @@ export function CameraView({
                 maxLength={64}
                 className="glass-input w-full rounded-2xl px-4 py-3 text-sm min-h-[46px]"
               />
+              <div className="relative">
+                <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="tel"
+                  value={newPersonPhone}
+                  onChange={(e) => {
+                    setNewPersonPhone(e.target.value);
+                    if (newPersonError) setNewPersonError('');
+                  }}
+                  placeholder={tr(lang, 'Số điện thoại (tùy chọn, lưu Storage)', 'Phone number (optional, saved in Storage)')}
+                  maxLength={PHONE_NUMBER_MAX_LENGTH}
+                  className="glass-input w-full rounded-2xl pl-10 pr-4 py-3 text-sm font-mono min-h-[46px]"
+                />
+              </div>
+              {newPersonError && (
+                <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{newPersonError}</p>
+              )}
               <div className="flex justify-end gap-2">
                 <GlassButton
-                  onClick={() => setShowAddModal(false)}
+                  onClick={() => {
+                    setShowAddModal(false);
+                    setNewPersonError('');
+                  }}
                   className="min-h-[42px] px-4 py-2 rounded-xl text-sm"
                 >
                   {tr(lang, 'Hủy', 'Cancel')}
@@ -2905,7 +3066,7 @@ export function CameraView({
         </div>
       )}
 
-      {/* Non-Study Distractor Object Warning Banner (2s rule) */}
+      {/* Biểu ngữ cảnh báo vật thể gây xao nhãng (quy tắc giữ 2 giây) */}
       {distractorObjectBanner && (
         <div className="glass-panel rounded-2xl px-4 py-3 border-rose-500/60 bg-rose-500/12 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-rose-700 dark:text-rose-200">
@@ -2921,7 +3082,66 @@ export function CameraView({
         </div>
       )}
 
-      {/* 5-Episode Alert Banner */}
+      {/* Thông báo màu vàng khi phát hiện dấu hiệu bệnh Tic trong cửa sổ 4–5 phút kèm hành động SMS & Gọi 0913850939 */}
+      {ticYellowBanner && (
+        <div className="glass-panel rounded-2xl px-4 py-3 border-2 border-yellow-400 bg-yellow-400/20 dark:bg-yellow-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg shadow-yellow-500/10">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-yellow-950 dark:text-yellow-100">
+              <AlertTriangle className="w-5 h-5 shrink-0 text-yellow-600 dark:text-yellow-300" />
+              <span>{ticYellowBanner}</span>
+            </div>
+            {ticDispatchStatus && (
+              <div className="pl-7 text-[11px] font-semibold text-yellow-900 dark:text-yellow-200">
+                {lang === 'vi'
+                  ? ticDispatchStatus.statusSummaryVi
+                  : ticDispatchStatus.statusSummaryEn}
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {ticDispatchStatus?.smsUri && ticDispatchStatus.studentPhoneDisplay && (
+              <a
+                href={ticDispatchStatus.smsUri}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-xs font-bold transition-colors"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>
+                  {tr(
+                    lang,
+                    `SMS ${ticDispatchStatus.studentPhoneDisplay}`,
+                    `SMS ${ticDispatchStatus.studentPhoneDisplay}`
+                  )}
+                </span>
+              </a>
+            )}
+            <a
+              href={
+                ticDispatchStatus?.telUri ||
+                buildTelActionUri(TIC_EMERGENCY_CALL_NUMBER) ||
+                `tel:${TIC_EMERGENCY_CALL_NUMBER}`
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
+            >
+              <PhoneCall className="w-3.5 h-3.5" />
+              <span>
+                {tr(
+                  lang,
+                  `Gọi ${TIC_EMERGENCY_CALL_NUMBER}`,
+                  `Call ${TIC_EMERGENCY_CALL_NUMBER}`
+                )}
+              </span>
+            </a>
+            <GlassButton
+              onClick={() => setTicYellowBanner('')}
+              className="text-xs font-semibold px-3 py-1.5 rounded-xl shrink-0 border-yellow-400/60"
+            >
+              {tr(lang, 'Đã ghi nhận', 'Dismiss')}
+            </GlassButton>
+          </div>
+        </div>
+      )}
+
+      {/* Biểu ngữ cảnh báo khi đạt mốc mỗi 5 lần mất tập trung */}
       {distractionBanner && (
         <div className="glass-panel rounded-2xl px-4 py-3 border-amber-400/60 bg-amber-500/12 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-amber-800 dark:text-amber-200">
@@ -2937,11 +3157,11 @@ export function CameraView({
         </div>
       )}
 
-      {/* Main Computer Vision Split Console */}
+      {/* Mục 6.2: Bố cục chia đôi chính — Sân khấu Camera bên trái & Cột HUD bên phải */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left: Futuristic Camera Stage & Controls */}
+        {/* Cột trái: Khung hình Camera AI và bảng phím tắt điều khiển */}
         <div className={`${hideColumn ? 'lg:col-span-12' : 'lg:col-span-7'} space-y-4`}>
-          {/* Overlay Shortcuts Bar (F, Y, V, O, G, H, N) */}
+          {/* Thanh phím tắt bật/tắt lớp phủ (F, Y, V, O, G, H, N) */}
           <div className="flex flex-wrap gap-1.5">
             {[
               { key: 'F', label: tr(lang, 'Hộp mặt', 'Face box'), active: showBox, onClick: () => setShowBox((v) => !v) },
@@ -2964,7 +3184,7 @@ export function CameraView({
             ))}
           </div>
 
-          {/* Video + Canvas Viewport */}
+          {/* Khung hiển thị Video trực tiếp & lớp vẽ Canvas AI */}
           <GlassCard interactive={false} className="rounded-3xl p-2.5 sm:p-3">
             <div className="relative w-full aspect-[4/3] rounded-2xl overflow-hidden bg-[#060B16] border border-cyan-500/20">
               <video
@@ -2988,7 +3208,7 @@ export function CameraView({
                 }`}
               />
 
-              {/* Subtle HUD Corner Brackets */}
+              {/* Khung góc trang trí HUD */}
               <div aria-hidden="true" className="pointer-events-none absolute inset-3">
                 <span className="absolute top-0 left-0 w-5 h-5 border-t-2 border-l-2 border-cyan-400/50 rounded-tl-md" />
                 <span className="absolute top-0 right-0 w-5 h-5 border-t-2 border-r-2 border-cyan-400/50 rounded-tr-md" />
@@ -2996,7 +3216,7 @@ export function CameraView({
                 <span className="absolute bottom-11 right-0 w-5 h-5 border-b-2 border-r-2 border-cyan-400/50 rounded-br-md" />
               </div>
 
-              {/* Top-left Live Mode Status Tag */}
+              {/* Thẻ trạng thái chế độ hoạt động ở góc trên bên trái */}
               <div className="pointer-events-none absolute top-3.5 left-4 flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/70 backdrop-blur-md border border-white/10 text-[11px] font-mono text-slate-200">
                 <span
                   className={`w-2 h-2 rounded-full ${
@@ -3025,7 +3245,7 @@ export function CameraView({
                 </div>
               )}
 
-              {/* Bottom Telemetry Scrim */}
+              {/* Thanh thông số FPS, số mặt và bộ điều khiển mô phỏng ở cạnh dưới */}
               <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-slate-950/80 backdrop-blur-md border border-white/10 text-white text-xs">
                 <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
                   {mode !== 'idle' && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />}
@@ -3127,6 +3347,27 @@ export function CameraView({
                     >
                       {simProps.book ? tr(lang, 'Sách: AN TOÀN', 'Book: SAFE') : tr(lang, '+ Sách/Vở', '+ Book')}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimProps((p) => ({ ...p, tic: !p.tic }))}
+                      className={`px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap ${
+                        simProps.tic ? 'bg-yellow-400 text-slate-950' : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      {simProps.tic ? tr(lang, 'Dấu hiệu Tic: BẬT', 'Tic Signs: ON') : tr(lang, '+ Dấu hiệu Tic', '+ Tic Signs')}
+                    </button>
+                    {simProps.tic && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          simTicFastForwardMsRef.current += 125_000;
+                        }}
+                        className="px-2 py-0.5 rounded font-semibold cursor-pointer whitespace-nowrap bg-yellow-500/85 text-slate-950"
+                        title={tr(lang, 'Tua nhanh đồng hồ mô phỏng thêm 2 phút để kiểm thử ngưỡng 4–5 phút', 'Advance simulation clock +2m to test 4-5m alert')}
+                      >
+                        {tr(lang, 'Tua +2p Tic', '+2m Tic')}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -3142,7 +3383,7 @@ export function CameraView({
             </div>
           </GlassCard>
 
-          {/* Roll Call + Sensitivity + Voice Context + Camera Parameters */}
+          {/* Mục 6.3: Bảng điểm danh, độ nhạy, khẩu lệnh giọng nói & cấu hình camera */}
           <GlassCard interactive={false} className="rounded-3xl p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5">
@@ -3212,7 +3453,7 @@ export function CameraView({
               </div>
             </div>
 
-            {/* Classroom Context & Voice Commands */}
+            {/* Ngữ cảnh lớp học & nhận diện khẩu lệnh giáo viên */}
             <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
@@ -3339,11 +3580,11 @@ export function CameraView({
           </GlassCard>
         </div>
 
-        {/* Right: Futuristic Telemetry HUD Column */}
+        {/* Mục 6.4: Cột phải — Cột thông số sinh trắc học HUD thời gian thực */}
         {!hideColumn && (
           <div className="lg:col-span-5 space-y-4">
             <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-5">
-              {/* SEI Live & Signal Quality Hero */}
+              {/* Thẻ điểm SEI trực tiếp & trạng thái chu kỳ cảnh báo */}
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <p className="text-xs font-semibold text-blue-600 dark:text-cyan-400">
@@ -3376,7 +3617,7 @@ export function CameraView({
                 </div>
               </div>
 
-              {/* Signal Quality & Calibration Meter */}
+              {/* Thanh đo chất lượng tín hiệu & tiến trình hiệu chuẩn */}
               <div className="glass-subtle rounded-2xl p-3.5 space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-mono">
                   <span className="text-slate-500 dark:text-slate-400">
@@ -3414,7 +3655,7 @@ export function CameraView({
                 </div>
               </div>
 
-              {/* 120-sample SEI Live Sparkline */}
+              {/* Biểu đồ đường SEI 120 mẫu gần nhất */}
               <div className="glass-subtle rounded-2xl p-3.5">
                 <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1.5">
                   <span>{tr(lang, 'Timeline chú ý 120 mẫu gần nhất', '120-sample live SEI timeline')}</span>
@@ -3453,7 +3694,7 @@ export function CameraView({
                 savedObjectsCount={(storage.objects || []).length}
               />
 
-              {/* Multi-person Live Roster — Strict 1-to-1 Isolated Metrics & Inline Rename */}
+              {/* Mục 6.5: Danh sách nhiều người đang đo — khóa 1-1 cô lập chỉ số & đổi tên tại chỗ */}
               {liveList.length > 0 && (
                 <div className="pt-3 border-t border-slate-200/70 dark:border-white/10 space-y-2.5">
                   <div className="flex items-center justify-between text-xs font-semibold text-blue-600 dark:text-cyan-400">

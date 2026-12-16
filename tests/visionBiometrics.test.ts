@@ -1,3 +1,11 @@
+// ============================================================================
+// KIỂM THỬ SINH TRẮC HỌC KHUÔN MẶT & KHÓA DANH TÍNH 1-1
+// Gồm các phần:
+//   PHẦN 1: Hàm tạo bộ 478 điểm mốc khuôn mặt giả lập phục vụ kiểm thử
+//   PHẦN 2: Kiểm thử làm mượt One-Euro & các ngưỡng ngáp, nhắm mắt, cúi/quay mặt
+//   PHẦN 3: Kiểm thử tính góc đầu 3D Z (~35°), nâng cấp ngưỡng cũ & khóa 1-1 đa mặt
+// ============================================================================
+
 import { describe, expect, it } from 'vitest';
 import {
   assignFacesOneToOne,
@@ -21,6 +29,10 @@ import {
 } from '../src/lib/visionEngine';
 import { createNewStudent } from '../src/lib/storageClient';
 
+// ----------------------------------------------------------------------------
+// PHẦN 1: HÀM TẠO BỘ 478 ĐIỂM MỐC KHUÔN MẶT GIẢ LẬP
+// ----------------------------------------------------------------------------
+/** Sinh bộ 478 điểm mốc khuôn mặt chuẩn hóa theo vị trí lệch (offsetX, offsetY) và tỷ lệ kích thước */
 function buildSyntheticFaceLandmarks(offsetX = 0, offsetY = 0, scale = 1): LandmarkPoint[] {
   const pts: LandmarkPoint[] = Array.from({ length: 478 }, () => ({
     x: 0.5 + offsetX,
@@ -32,7 +44,7 @@ function buildSyntheticFaceLandmarks(offsetX = 0, offsetY = 0, scale = 1): Landm
     pts[idx] = { x: 0.5 + offsetX + x * scale, y: 0.5 + offsetY + y * scale, z };
   };
 
-  // Eyes & eyebrows & oval landmarks for EAR, HeadPose, Gaze & 24-ratio signature
+  // Thiết lập điểm mốc mắt, lông mày, mũi và viền mặt oval để đo EAR, hướng đầu, ánh nhìn & chữ ký 24 tỷ lệ
   set(33, -0.07, -0.03);
   set(133, -0.025, -0.03);
   set(160, -0.055, -0.042);
@@ -80,12 +92,16 @@ function buildSyntheticFaceLandmarks(offsetX = 0, offsetY = 0, scale = 1): Landm
   return pts;
 }
 
-describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
-  it('suppresses micro-jitter smoothly with One-Euro overlay filter', () => {
+// ----------------------------------------------------------------------------
+// PHẦN 2: KIỂM THỬ LÀM MƯỢT & CÁC NGƯỠNG THỜI GIAN CẢNH BÁO
+// ----------------------------------------------------------------------------
+describe('Kiểm thử ngưỡng sinh trắc học visionEngine & khóa danh tính 1-1', () => {
+  // Mục 2.1: Bộ lọc One-Euro khử rung vi mô khi đầu đứng yên
+  it('triệt tiêu rung vi mô mượt mà bằng bộ lọc One-Euro cho khung overlay', () => {
     const state = createFaceOverlaySmootherState();
     const baseFace = buildSyntheticFaceLandmarks(0, 0, 1);
 
-    // Initial seed frame
+    // Khung hình khởi tạo ban đầu
     const r0 = smoothFacesForOverlay({
       stateMap: state,
       faces: [baseFace],
@@ -94,7 +110,7 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     });
     expect(r0.smoothedFaces).toHaveLength(1);
 
-    // Tiny noisy step (+0.0008 normalized) should be heavily damped by dead-zone One-Euro filter
+    // Nhiễu nhỏ (+0.0008 chuẩn hóa) phải bị hãm mạnh bởi vùng chết của bộ lọc One-Euro
     const jitterFace = baseFace.map((p) => ({ ...p, x: p.x + 0.0008, y: p.y - 0.0006 }));
     const r1 = smoothFacesForOverlay({
       stateMap: state,
@@ -107,7 +123,8 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(smoothedShift).toBeLessThan(rawShift * 0.25);
   });
 
-  it('triggers yawn distraction strictly at calibrated 7s threshold', () => {
+  // Mục 2.2: Ngáp đủ ngưỡng 7 giây
+  it('chỉ kích hoạt cảnh báo ngáp đúng tại mốc 7 giây', () => {
     const tracker = {
       openedAtMs: null,
       lastWideAtMs: 0,
@@ -133,7 +150,8 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(tracker.yawnCount).toBe(1);
   });
 
-  it('triggers sleeping drowsy state after 2 minutes of eye closure', () => {
+  // Mục 2.3: Nhắm mắt liên tục 2 phút tính trạng thái buồn ngủ / ngủ gật
+  it('kích hoạt trạng thái ngủ gật sau 2 phút nhắm mắt liên tục', () => {
     const tracker = { closedSinceMs: null, latched: false, cooldownUntilMs: 0 };
     evaluateEyeClosure({ tracker, ear: 0.14, earThreshold: 0.21, now: 5000 });
     const mid = evaluateEyeClosure({ tracker, ear: 0.14, earThreshold: 0.21, now: 65000 });
@@ -148,10 +166,11 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(end.drowsyTriggered).toBe(true);
   });
 
-  it('triggers head-down at 3m with >=35° threshold during lecture and exempts note_taking', () => {
+  // Mục 2.4: Cúi đầu 3 phút với ngưỡng góc >= 35° khi giảng bài và miễn trừ khi ghi chép
+  it('kích hoạt cúi đầu sau 3 phút ở ngưỡng >= 35° khi giảng bài và miễn trừ khi ghi chép', () => {
     const tracker = { bowedSinceMs: null, lastBowedAtMs: 0, latched: false, cooldownUntilMs: 0 };
 
-    // 28° should NOT trigger under the upgraded 35° threshold
+    // Góc 28° KHÔNG kích hoạt theo ngưỡng mới 35°
     const mildBow = evaluateHeadDown({
       tracker,
       pitchDeg: 28,
@@ -162,7 +181,7 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(mildBow.isHeadDownNow).toBe(false);
     expect(mildBow.headDownTriggered).toBe(false);
 
-    // 38° is exempt when taking notes
+    // Góc 38° được miễn trừ trong ngữ cảnh tự học / ghi chép
     const exempted = evaluateHeadDown({
       tracker,
       pitchDeg: 38,
@@ -172,7 +191,7 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     });
     expect(exempted.headDownTriggered).toBe(false);
 
-    // 38° continuous for 3 minutes triggers HEAD_DOWN in lecture
+    // Giữ cúi >= 38° liên tục 3 phút trong tiết giảng bài sẽ kích hoạt HEAD_DOWN
     evaluateHeadDown({
       tracker,
       pitchDeg: 38,
@@ -190,7 +209,8 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(trig.headDownTriggered).toBe(true);
   });
 
-  it('triggers look-away at 45s continuous turn', () => {
+  // Mục 2.5: Quay mặt liên tục 45 giây
+  it('kích hoạt cảnh báo quay mặt đi nơi khác sau 45 giây liên tục', () => {
     const tracker = { turnedSinceMs: null, lastTurnedAtMs: 0, latched: false, cooldownUntilMs: 0 };
     evaluateLookAway({ tracker, isTurned: true, now: 2000 });
     const before = evaluateLookAway({ tracker, isTurned: true, now: 40000 });
@@ -204,13 +224,18 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(after.lookAwayTriggered).toBe(true);
   });
 
-  it('computes 3D Z + nose-eye-chin head pose accurately across neutral, head-down and turns', () => {
+  // --------------------------------------------------------------------------
+  // PHẦN 3: KIỂM THỬ TÍNH GÓC ĐẦU 3D, NÂNG NGƯỠNG CŨ & KHÓA 1-1 ĐA MẶT
+  // --------------------------------------------------------------------------
+
+  // Mục 3.1: Độ chính xác thuật toán tính Yaw/Pitch từ 3D Z và tỷ lệ mũi-mắt-cằm
+  it('tính chính xác góc cúi và quay đầu bằng 3D Z + tỷ lệ mũi-mắt-cằm qua các tư thế', () => {
     const neutral = buildSyntheticFaceLandmarks();
     const neutralPose = computeHeadPose(neutral);
     expect(Math.abs(neutralPose.yaw)).toBeLessThan(5);
     expect(Math.abs(neutralPose.pitch)).toBeLessThan(8);
 
-    // Clear 3D + geometric head-down bow (~40°+)
+    // Tư thế cúi đầu rõ rệt (~40°+)
     const bowed = buildSyntheticFaceLandmarks();
     bowed[1] = { ...bowed[1], y: bowed[1].y + 0.085, z: -0.05 };
     bowed[10] = { ...bowed[10], z: -0.11 };
@@ -218,7 +243,7 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     const bowPose = computeHeadPose(bowed);
     expect(bowPose.pitch).toBeGreaterThanOrEqual(DEFAULT_HEAD_DOWN_PITCH_DEG);
 
-    // Clear 3D + geometric head turn right (~40°+)
+    // Tư thế quay mặt sang phải rõ rệt (~40°+)
     const turnRight = buildSyntheticFaceLandmarks();
     turnRight[1] = { ...turnRight[1], x: turnRight[1].x + 0.072, z: -0.04 };
     turnRight[33] = { ...turnRight[33], z: -0.065 };
@@ -228,7 +253,7 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     const rightPose = computeHeadPose(turnRight);
     expect(rightPose.yaw).toBeGreaterThanOrEqual(DEFAULT_LOOK_AWAY_YAW_DEG);
 
-    // Mirror left turn
+    // Tư thế quay mặt sang trái đối xứng
     const turnLeft = buildSyntheticFaceLandmarks();
     turnLeft[1] = { ...turnLeft[1], x: turnLeft[1].x - 0.072, z: -0.04 };
     turnLeft[33] = { ...turnLeft[33], z: 0.065 };
@@ -239,7 +264,8 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(leftPose.yaw).toBeLessThanOrEqual(-DEFAULT_LOOK_AWAY_YAW_DEG);
   });
 
-  it('upgrades legacy ~24°/19° baselines to >=35° and prevents false LOOK_AWAY at 24° yaw', () => {
+  // Mục 3.2: Nâng cấp baseline cũ (~24°/19°) lên tối thiểu 35° để tránh báo nhầm
+  it('nâng cấp ngưỡng cũ ~24°/19° lên >=35° và không báo nhầm LOOK_AWAY ở góc 24°', () => {
     const legacyStudent = createNewStudent('Trần Thị B', { id: 'HS_B' });
     legacyStudent.habitBaseline.thrLookYaw = 24;
     legacyStudent.habitBaseline.thrLookPitch = 19;
@@ -294,7 +320,8 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(clearTurnMetrics.alertCode).toBe('LOOK_AWAY');
   });
 
-  it('enforces strict 1-to-1 assignment so two faces never share the same student profile', () => {
+  // Mục 3.3: Khóa 1-1 chống gán trùng hồ sơ giữa hai khuôn mặt
+  it('ép buộc gán 1-1 để hai khuôn mặt không bao giờ dùng chung một hồ sơ', () => {
     const faceA = buildSyntheticFaceLandmarks(-0.18, 0, 1);
     const faceB = buildSyntheticFaceLandmarks(0.18, 0, 1);
     const sigA = extractFaceSignature(faceA)!;
@@ -316,7 +343,8 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     expect(mappedIds).toHaveLength(1);
   });
 
-  it('maintains rock-solid 1-to-1 identities across 6 concurrent faces even when landmark order shuffles', () => {
+  // Mục 3.4: Giữ ổn định danh tính 1-1 cho 6 khuôn mặt đồng thời kể cả khi thứ tự mảng đảo lộn
+  it('giữ vững danh tính 1-1 cho 6 khuôn mặt đồng thời ngay cả khi thứ tự landmark đảo ngược', () => {
     const offsets = [
       { x: -0.30, y: -0.15 },
       { x: -0.10, y: -0.15 },
@@ -327,7 +355,7 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
     ];
     const syntheticFaces = offsets.map((o, i) => {
       const f = buildSyntheticFaceLandmarks(o.x, o.y, 0.72 + i * 0.03);
-      // Slight subtle jaw-width biometric distinction per person
+      // Tạo sai khác nhẹ về bề rộng quai hàm để phân biệt từng cá nhân
       f[234] = { ...f[234], x: f[234].x - i * 0.004 };
       f[454] = { ...f[454], x: f[454].x + i * 0.004 };
       return f;
@@ -338,7 +366,7 @@ describe('visionEngine biometric thresholds & 1-to-1 tracking', () => {
       createNewStudent(`HS_${i + 1}`, { id: `S_${i + 1}`, faceSignatures: [sigs[i]] })
     );
 
-    // Shuffle detection array order (reversed) as happens in real MediaPipe frames
+    // Đảo ngược thứ tự mảng kết quả giống như biến động thực tế từ MediaPipe
     const revFaces = [...syntheticFaces].reverse();
     const revOffsets = [...offsets].reverse();
     const revSigs = [...sigs].reverse();

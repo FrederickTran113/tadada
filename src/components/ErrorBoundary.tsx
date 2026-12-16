@@ -1,6 +1,14 @@
+/**
+ * TỆP: src/components/ErrorBoundary.tsx
+ * VAI TRÒ: Bắt lỗi runtime của cây React và hiển thị màn hình khôi phục thân thiện.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khai báo Props / State của ErrorBoundary
+ *   - PHẦN 2: Vòng đời bắt lỗi và giao diện thông báo thân thiện
+ */
 import type { ReactNode } from 'react';
 import { Component } from 'react';
 
+// PHẦN 1: Khai báo Props / State của ErrorBoundary
 interface ErrorBoundaryProps {
   children: ReactNode;
 }
@@ -10,6 +18,7 @@ interface ErrorBoundaryState {
   errorMessage: string;
 }
 
+// PHẦN 2: Vòng đời bắt lỗi và giao diện thông báo thân thiện
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   constructor(props: ErrorBoundaryProps) {
     super(props);
@@ -32,7 +41,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           friendly = `Lỗi đồng bộ Storage (${parsed.operationType}): ${parsed.error}`;
         }
       } catch {
-        // Keep raw error message
+        // Giữ nguyên thông báo lỗi gốc nếu chuỗi lỗi không phải JSON chuẩn của Firestore
       }
 
       return (

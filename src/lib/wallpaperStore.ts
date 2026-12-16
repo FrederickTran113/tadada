@@ -1,11 +1,29 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/wallpaperStore.ts
+ * VAI TRÒ: Quản lý tùy chọn hình nền giao diện, các mẫu nền có sẵn và nén ảnh
+ *          tải lên để lưu bền vững trong localStorage theo từng tài khoản
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Kiểu cấu hình hình nền & danh sách mẫu giao diện có sẵn
+ *   - PHẦN 2: Đọc/ghi tùy chọn hình nền từ localStorage theo UID
+ *   - PHẦN 3: Giảm kích thước & nén tệp ảnh nền thành Data URL WebP/JPEG
+ * ============================================================================
+ */
+
+// ============================================================================
+// PHẦN 1: KIỂU CẤU HÌNH HÌNH NỀN & DANH SÁCH MẪU GIAO DIỆN CÓ SẴN
+// ============================================================================
+
+/** Cấu hình hiển thị hình nền và hiệu ứng làm mờ/lớp phủ đọc chữ */
 export interface WallpaperPrefs {
   imageDataUrl: string;
   presetId: 'default' | 'aurora_indigo' | 'emerald_mist' | 'sunset_rose' | 'midnight_cosmos';
-  dimOpacity: number; // 0.15 .. 0.85 scrim opacity for readability
-  blurPx: number; // 0 .. 18 backdrop image blur
+  dimOpacity: number; // Độ tối lớp phủ (0.15 .. 0.85) giúp chữ luôn dễ đọc
+  blurPx: number; // Độ mờ nền ảnh hậu cảnh (0 .. 18 px)
   motionEffects: boolean;
 }
 
+/** Cấu hình hình nền mặc định ban đầu */
 export const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
   imageDataUrl: '',
   presetId: 'default',
@@ -14,6 +32,7 @@ export const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
   motionEffects: true,
 };
 
+/** Thông tin mô tả một mẫu nền dựng sẵn */
 export interface WallpaperPresetOption {
   id: WallpaperPrefs['presetId'];
   nameVi: string;
@@ -21,6 +40,7 @@ export interface WallpaperPresetOption {
   previewClass: string;
 }
 
+/** Danh sách 5 mẫu nền chuyển sắc sẵn có */
 export const WALLPAPER_PRESETS: WallpaperPresetOption[] = [
   {
     id: 'default',
@@ -54,10 +74,15 @@ export const WALLPAPER_PRESETS: WallpaperPresetOption[] = [
   },
 ];
 
+// ============================================================================
+// PHẦN 2: ĐỌC/GHI TÙY CHỌN HÌNH NỀN TỪ LOCALSTORAGE THEO UID
+// ============================================================================
+
 function storageKey(uid?: string | null): string {
   return `focuschange_wallpaper_${uid || 'guest'}`;
 }
 
+/** Tải cấu hình hình nền của người dùng từ localStorage (có ràng buộc biên an toàn) */
 export function loadWallpaperPrefs(uid?: string | null): WallpaperPrefs {
   try {
     const raw = window.localStorage.getItem(storageKey(uid));
@@ -84,6 +109,7 @@ export function loadWallpaperPrefs(uid?: string | null): WallpaperPrefs {
   }
 }
 
+/** Lưu cấu hình hình nền vào localStorage (trả về false nếu vượt dung lượng trình duyệt) */
 export function saveWallpaperPrefs(uid: string | null | undefined, prefs: WallpaperPrefs): boolean {
   try {
     window.localStorage.setItem(storageKey(uid), JSON.stringify(prefs));
@@ -93,8 +119,12 @@ export function saveWallpaperPrefs(uid: string | null | undefined, prefs: Wallpa
   }
 }
 
+// ============================================================================
+// PHẦN 3: GIẢM KÍCH THƯỚC & NÉN TỆP ẢNH NỀN THÀNH DATA URL WEBP/JPEG
+// ============================================================================
+
 /**
- * Downscales and compresses a user-selected image file so it fits fast & reliably in localStorage.
+ * Thu nhỏ độ phân giải tối đa 1920x1080 và nén ảnh người dùng chọn để lưu nhanh, gọn trong localStorage.
  */
 export function compressWallpaperFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -130,7 +160,7 @@ export function compressWallpaperFile(file: File): Promise<string> {
         if (!compressed.startsWith('data:image/webp')) {
           compressed = canvas.toDataURL('image/jpeg', 0.84);
         }
-        // If still larger than ~1.8MB, step down quality slightly
+        // Nếu chuỗi nén vẫn lớn hơn ~1.8MB thì hạ nhẹ chất lượng JPEG xuống 0.72
         if (compressed.length > 1_800_000) {
           compressed = canvas.toDataURL('image/jpeg', 0.72);
         }

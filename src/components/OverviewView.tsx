@@ -1,3 +1,13 @@
+/**
+ * TỆP: src/components/OverviewView.tsx
+ * VAI TRÒ: Màn hình Tổng quan hiển thị KPI chính, biểu đồ xu hướng SEI và lối tắt thao tác nhanh.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khai báo Props & tính toán số liệu tổng hợp tức thì
+ *   - PHẦN 2: Phần đầu trang & thẻ thêm nhanh hồ sơ khi Storage còn trống
+ *   - PHẦN 3: Dải 4 thẻ KPI chính
+ *   - PHẦN 4: Biểu đồ xu hướng SEI & cột trạng thái Camera / Đồng bộ Cloud
+ *   - PHẦN 5: Danh sách cảnh báo mốc 5-lần và nhật ký hoạt động gần đây
+ */
 import { useState } from 'react';
 import {
   Activity,
@@ -5,6 +15,7 @@ import {
   Camera,
   Cloud,
   Database,
+  Phone,
   Play,
   Plus,
   Share2,
@@ -13,9 +24,15 @@ import {
 } from 'lucide-react';
 import type { StorageSnapshot } from '../types';
 import { tr } from '../lib/i18n';
+import {
+  isValidPhoneNumberInput,
+  PHONE_NUMBER_MAX_LENGTH,
+  sanitizePhoneNumber,
+} from '../lib/storageClient';
 import { GlassButton, GlassCard } from './GlassTouch';
 import { EmptyState, KpiCard, SectionHeader } from './DashboardPrimitives';
 
+// PHẦN 1: Khai báo Props & tính toán số liệu tổng hợp tức thì
 interface OverviewViewProps {
   storage: StorageSnapshot;
   cameraRunning: boolean;
@@ -25,7 +42,7 @@ interface OverviewViewProps {
     tab: 'overview' | 'camera' | 'storage' | 'students' | 'analysis' | 'alerts' | 'reports' | 'settings'
   ) => void;
   onOpenShare: () => void;
-  onAddStudent: (name: string) => Promise<void>;
+  onAddStudent: (name: string, phoneNumber?: string) => Promise<void>;
 }
 
 export function OverviewView({
@@ -39,6 +56,8 @@ export function OverviewView({
 }: OverviewViewProps) {
   const lang = storage.settings.lang;
   const [quickName, setQuickName] = useState('');
+  const [quickPhone, setQuickPhone] = useState('');
+  const [quickError, setQuickError] = useState('');
   const [saving, setSaving] = useState(false);
 
   const avgSei = storage.students.length
@@ -61,10 +80,22 @@ export function OverviewView({
   const handleQuickAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!quickName.trim() || saving) return;
+    if (!isValidPhoneNumberInput(quickPhone)) {
+      setQuickError(
+        tr(
+          lang,
+          'Số điện thoại chỉ gồm chữ số, khoảng trắng, dấu +, (), -, . (tối đa 24 ký tự).',
+          'Phone number may contain digits, spaces, +, (), -, . (max 24 chars).'
+        )
+      );
+      return;
+    }
+    setQuickError('');
     setSaving(true);
     try {
-      await onAddStudent(quickName.trim());
+      await onAddStudent(quickName.trim(), sanitizePhoneNumber(quickPhone));
       setQuickName('');
+      setQuickPhone('');
     } finally {
       setSaving(false);
     }
@@ -72,7 +103,7 @@ export function OverviewView({
 
   return (
     <div className="space-y-6">
-      {/* Executive Dashboard Header */}
+      {/* PHẦN 2: Tiêu đề bảng điều khiển & lối tắt thao tác nhanh */}
       <SectionHeader
         eyebrow={`${userDisplayName} · ${storage.settings.className}`}
         title={tr(lang, 'Trung tâm Phân tích Tập trung FocusChange AI', 'FocusChange AI Analytics Overview')}
@@ -109,7 +140,7 @@ export function OverviewView({
         }
       />
 
-      {/* Quick Empty-State Onboarding */}
+      {/* Mục 2.1: Thẻ thêm nhanh hồ sơ đầu tiên khi kho lưu trữ còn trống */}
       {storage.students.length === 0 && (
         <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-4">
           <div className="flex items-start gap-3">
@@ -130,29 +161,48 @@ export function OverviewView({
             </div>
           </div>
 
-          <form onSubmit={handleQuickAdd} className="flex flex-col sm:flex-row gap-2.5">
-            <input
-              type="text"
-              value={quickName}
-              onChange={(e) => setQuickName(e.target.value)}
-              placeholder={tr(lang, 'Ví dụ: Nguyễn Minh Anh hoặc Học viên A...', 'e.g. Alex Morgan or Student A...')}
-              maxLength={64}
-              className="glass-input flex-1 rounded-xl px-4 py-2.5 text-sm min-h-[44px]"
-            />
-            <GlassButton
-              type="submit"
-              variant="primary"
-              disabled={saving || !quickName.trim()}
-              className="min-h-[44px] px-5 py-2 rounded-xl text-sm font-semibold whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{saving ? tr(lang, 'Đang lưu...', 'Saving...') : tr(lang, 'Thêm vào Storage', 'Add to Storage')}</span>
-            </GlassButton>
+          <form onSubmit={handleQuickAdd} className="space-y-2">
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="text"
+                value={quickName}
+                onChange={(e) => setQuickName(e.target.value)}
+                placeholder={tr(lang, 'Ví dụ: Nguyễn Minh Anh hoặc Học viên A...', 'e.g. Alex Morgan or Student A...')}
+                maxLength={64}
+                className="glass-input flex-1 rounded-xl px-4 py-2.5 text-sm min-h-[44px]"
+              />
+              <div className="relative sm:w-64">
+                <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="tel"
+                  value={quickPhone}
+                  onChange={(e) => {
+                    setQuickPhone(e.target.value);
+                    if (quickError) setQuickError('');
+                  }}
+                  placeholder={tr(lang, 'Số điện thoại (tùy chọn)', 'Phone number (optional)')}
+                  maxLength={PHONE_NUMBER_MAX_LENGTH}
+                  className="glass-input w-full rounded-xl pl-10 pr-3.5 py-2.5 text-sm min-h-[44px] font-mono"
+                />
+              </div>
+              <GlassButton
+                type="submit"
+                variant="primary"
+                disabled={saving || !quickName.trim()}
+                className="min-h-[44px] px-5 py-2 rounded-xl text-sm font-semibold whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{saving ? tr(lang, 'Đang lưu...', 'Saving...') : tr(lang, 'Thêm vào Storage', 'Add to Storage')}</span>
+              </GlassButton>
+            </div>
+            {quickError && (
+              <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{quickError}</p>
+            )}
           </form>
         </GlassCard>
       )}
 
-      {/* 4 Executive KPI Cards */}
+      {/* PHẦN 3: Dải 4 thẻ KPI tổng quan */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
           index={0}
@@ -196,9 +246,9 @@ export function OverviewView({
         />
       </div>
 
-      {/* Main Analytics + System Status Grid */}
+      {/* PHẦN 4: Biểu đồ xu hướng SEI & cột trạng thái Camera / Đồng bộ Cloud */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Engagement Trend Chart */}
+        {/* Mục 4.1: Đồ thị xu hướng chỉ số tập trung SEI qua các phiên */}
         <GlassCard interactive={false} className="lg:col-span-8 rounded-3xl p-5 sm:p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/70 dark:border-white/10">
             <div>
@@ -322,7 +372,7 @@ export function OverviewView({
           )}
         </GlassCard>
 
-        {/* Camera Status & Storage Synchronization Column */}
+        {/* Mục 4.2: Cột trạng thái Camera AI và đồng bộ Cloud Storage */}
         <div className="lg:col-span-4 space-y-5">
           <GlassCard interactive={false} className="rounded-3xl p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
@@ -404,7 +454,7 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* Recent Alerts + Recent Activity */}
+      {/* PHẦN 5: Cảnh báo mất tập trung và nhật ký hoạt động gần đây */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-4">
           <div className="flex items-center justify-between">

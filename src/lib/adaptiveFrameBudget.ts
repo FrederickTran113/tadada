@@ -1,9 +1,15 @@
-/**
- * Adaptive Frame Budget Manager
- * Monitors per-frame FaceLandmarker + auxiliary task duration via EMA
- * and dynamically paces HandLandmarker & ObjectDetector intervals so the
- * 478-landmark One-Euro mesh overlay stays fluid across 4–8 faces and varied hardware.
- */
+// ============================================================================
+// BỘ ĐIỀU TIẾT NGÂN SÁCH KHUNG HÌNH THÍCH ỨNG (ADAPTIVE FRAME BUDGET)
+// Nhiệm vụ: Theo dõi thời gian xử lý mỗi khung hình qua trung bình trượt EMA
+// và tự điều chỉnh chu kỳ chạy HandLandmarker / ObjectDetector để giữ lớp vẽ
+// 478 điểm mặt One-Euro luôn mượt mà với 4–8 khuôn mặt trên mọi phần cứng.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// PHẦN 1: KIỂU TRẠNG THÁI & KHỞI TẠO NGÂN SÁCH KHUNG HÌNH
+// ----------------------------------------------------------------------------
+
+/** Trạng thái ngân sách khung hình hiện tại gồm thời gian EMA và khoảng nghỉ AI phụ */
 export interface AdaptiveBudgetState {
   emaFrameMs: number;
   handIntervalMs: number;
@@ -11,6 +17,7 @@ export interface AdaptiveBudgetState {
   tier: 'optimal' | 'balanced' | 'conserve';
 }
 
+/** Khởi tạo trạng thái điều tiết nhịp xử lý mặc định ở mức tối ưu */
 export function createAdaptiveBudgetState(
   baseHandMs = 155,
   baseObjectMs = 140
@@ -23,6 +30,11 @@ export function createAdaptiveBudgetState(
   };
 }
 
+// ----------------------------------------------------------------------------
+// PHẦN 2: CẬP NHẬT NHỊP CHẠY BÀN TAY & VẬT THỂ THEO TẢI THỰC TẾ
+// ----------------------------------------------------------------------------
+
+/** Cập nhật thời gian xử lý EMA và chọn mức tiết kiệm tải tương ứng số khuôn mặt */
 export function updateAdaptiveBudget(
   state: AdaptiveBudgetState,
   frameElapsedMs: number,
@@ -30,10 +42,12 @@ export function updateAdaptiveBudget(
   baseObjectMs = 140,
   faceCount = 1
 ): AdaptiveBudgetState {
+  // Giới hạn giá trị đo để tránh một khung hình giật đột biến làm sai lệch EMA
   const clamped = Math.max(4, Math.min(250, frameElapsedMs));
   const ema = state.emaFrameMs * 0.84 + clamped * 0.16;
   state.emaFrameMs = ema;
 
+  // Cộng thêm khoảng giãn nhịp khi số khuôn mặt đồng thời từ 3 hoặc 5 người trở lên
   const crowdPadMs = faceCount >= 5 ? 55 : faceCount >= 3 ? 25 : 0;
 
   if (ema > 52) {

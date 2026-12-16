@@ -1,5 +1,18 @@
+// ============================================================================
+// XỬ LÝ VÙNG QUAN TÂM KHÔNG GIAN (ROI HELPERS — TAY, MẶT & BÀN HỌC)
+// Gồm các phần:
+//   PHẦN 1: Kiểu dữ liệu vùng tay, khuôn mặt, bàn học & tính toán hình học
+//   PHẦN 2: Suy luận vùng cầm nắm bàn tay & vùng khuôn mặt / bàn học
+//   PHẦN 3: Phân loại 3 vùng tương tác & Bảo vệ chống nhận nhầm khuôn mặt
+// ============================================================================
+
 import type { LandmarkPoint } from './visionEngine';
 
+// ----------------------------------------------------------------------------
+// PHẦN 1: KIỂU DỮ LIỆU VÙNG & TÍNH TOÁN HÌNH HỌC CƠ BẢN
+// ----------------------------------------------------------------------------
+
+/** Khung hình chữ nhật chuẩn hóa theo tọa độ 0..1 */
 export interface NormalizedBox {
   x: number;
   y: number;
@@ -7,6 +20,7 @@ export interface NormalizedBox {
   height: number;
 }
 
+/** Vùng bàn tay gồm hộp bao tổng thể, điểm chụm ngón và vùng cổ tay */
 export interface HandGripRegion {
   box: NormalizedBox;
   pinchPoints: { x: number; y: number }[];
@@ -15,6 +29,7 @@ export interface HandGripRegion {
   wristBox?: NormalizedBox;
 }
 
+/** Khung vùng khuôn mặt được nới biên hợp lý */
 export interface FaceZoneBox {
   x: number;
   y: number;
@@ -22,6 +37,7 @@ export interface FaceZoneBox {
   height: number;
 }
 
+/** Khung vùng mặt bàn học suy luận phía dưới khuôn mặt */
 export interface DeskStudyZone {
   x: number;
   y: number;
@@ -29,8 +45,10 @@ export interface DeskStudyZone {
   height: number;
 }
 
+/** Ba vùng tương tác chuẩn của vật thể */
 export type InteractionZoneKind = 'hand' | 'face' | 'desk';
 
+/** Tính chỉ số giao trên hợp (IoU) giữa hai khung hình chữ nhật chuẩn hóa */
 export function boxIoU(a: NormalizedBox, b: NormalizedBox): number {
   const x1 = Math.max(a.x, b.x);
   const y1 = Math.max(a.y, b.y);
@@ -43,6 +61,7 @@ export function boxIoU(a: NormalizedBox, b: NormalizedBox): number {
   return inter / Math.max(1e-5, areaA + areaB - inter);
 }
 
+/** Chuyển khung vật thể thành biên ROI an toàn (không vượt quá [0..1] và đủ diện tích tối thiểu) */
 export function toSafeRoi(box: NormalizedBox, pad = 0.05) {
   const minSpan = 0.12;
   const cx = box.x + box.width / 2;
@@ -56,6 +75,12 @@ export function toSafeRoi(box: NormalizedBox, pad = 0.05) {
   return { left, top, right, bottom };
 }
 
+// ----------------------------------------------------------------------------
+// PHẦN 2: SUY LUẬN VÙNG CẦM NẮM BÀN TAY, KHUÔN MẶT & MẶT BÀN HỌC
+// ----------------------------------------------------------------------------
+
+// Mục 2.1: Trích xuất vùng bàn tay, đầu ngón tay chụm và cổ tay từ 21 điểm HandLandmarker
+/** Tính danh sách vùng cầm nắm bàn tay từ tập điểm mốc 21 khớp tay */
 export function computeHandGripRegions(landmarksList: { x: number; y: number }[][]): HandGripRegion[] {
   return landmarksList
     .filter((pts) => pts.length >= 21)
@@ -116,6 +141,8 @@ export function computeHandGripRegions(landmarksList: { x: number; y: number }[]
     });
 }
 
+// Mục 2.2: Kiểm tra vật thể có đang được cầm trên tay hoặc nằm ở cổ tay không
+/** Kiểm tra khung vật thể có chạm hoặc nằm sát vùng cầm nắm bàn tay */
 export function isBoxNearHandGrip(box: NormalizedBox, handBoxes: HandGripRegion[]): boolean {
   for (const h of handBoxes) {
     if (boxIoU(box, h.box) > 0.08) return true;
@@ -133,6 +160,7 @@ export function isBoxNearHandGrip(box: NormalizedBox, handBoxes: HandGripRegion[
   return false;
 }
 
+/** Kiểm tra khung vật thể có nằm sát cổ tay (hữu ích để loại đồng hồ đeo tay khỏi điện thoại) */
 export function isBoxNearWrist(box: NormalizedBox, handBoxes: HandGripRegion[]): boolean {
   for (const h of handBoxes) {
     const w = h.wristPoint;
@@ -149,6 +177,8 @@ export function isBoxNearWrist(box: NormalizedBox, handBoxes: HandGripRegion[]):
   return false;
 }
 
+// Mục 2.3: Suy luận vùng khuôn mặt và vùng mặt bàn học phía trước học sinh
+/** Tính danh sách khung vùng khuôn mặt đã nới biên từ điểm mốc FaceLandmarker */
 export function computeFaceZones(faces: LandmarkPoint[][]): FaceZoneBox[] {
   return faces
     .filter((pts) => pts.length >= 10)
@@ -179,12 +209,12 @@ export function computeFaceZones(faces: LandmarkPoint[][]): FaceZoneBox[] {
 }
 
 /**
- * Infers each student's study desk surface directly below/in front of their face zone,
- * keeping background walls & upper ceiling clutter excluded while capturing desk items.
+ * Suy luận vùng mặt bàn học ngay phía dưới/trước mỗi học sinh dựa trên vị trí khuôn mặt,
+ * giúp thu nhận đồ dùng học tập trên bàn nhưng vẫn loại bỏ nhiễu tường và trần phòng.
  */
 export function computeDeskZones(faceZones: FaceZoneBox[]): DeskStudyZone[] {
   if (!faceZones.length) {
-    // Fallback lower-center desk band if student bowed completely out of frame temporarily
+    // Dải bàn học dự phòng ở nửa dưới khung hình nếu học sinh tạm thời cúi khuất mặt
     return [{ x: 0.08, y: 0.50, width: 0.84, height: 0.49 }];
   }
   return faceZones.map((fz) => {
@@ -203,6 +233,11 @@ export function computeDeskZones(faceZones: FaceZoneBox[]): DeskStudyZone[] {
   });
 }
 
+// ----------------------------------------------------------------------------
+// PHẦN 3: PHÂN LOẠI 3 VÙNG TƯƠNG TÁC & BẢO VỆ CHỐNG NHẬN NHẦM KHUÔN MẶT
+// ----------------------------------------------------------------------------
+
+/** Kiểm tra khung vật thể có nằm gần vùng khuôn mặt học sinh hay không */
 export function isBoxNearFaceZone(box: NormalizedBox, faceZones: FaceZoneBox[]): boolean {
   const boxArea = box.width * box.height;
   if (boxArea > 0.36 || box.width > 0.65 || box.height > 0.65) return false;
@@ -226,6 +261,7 @@ export function isBoxNearFaceZone(box: NormalizedBox, faceZones: FaceZoneBox[]):
   return false;
 }
 
+/** Kiểm tra khung vật thể có nằm trên vùng bàn học phía dưới học sinh hay không */
 export function isBoxOnDeskZone(box: NormalizedBox, deskZones: DeskStudyZone[]): boolean {
   const boxArea = box.width * box.height;
   if (boxArea > 0.36 || box.width > 0.68 || box.height > 0.68) return false;
@@ -248,6 +284,7 @@ export function isBoxOnDeskZone(box: NormalizedBox, deskZones: DeskStudyZone[]):
   return false;
 }
 
+/** Phân loại vật thể vào vùng ưu tiên: 'hand' -> 'face' -> 'desk' hoặc null nếu là nền ngoài */
 export function classifyObjectInteractionZone(
   box: NormalizedBox,
   handBoxes: HandGripRegion[],
@@ -262,8 +299,8 @@ export function classifyObjectInteractionZone(
 }
 
 /**
- * Returns true when a candidate box substantially encompasses a detected student face itself
- * rather than a smaller object merely held near the mouth/ear/chin.
+ * Trả về true khi khung vật thể thực chất đang bao trùm chính khuôn mặt học sinh
+ * (giúp chặn nhận nhầm khuôn mặt thành máy tính cầm tay hoặc đồ vật khác).
  */
 export function isBoxDominatedByFace(
   box: NormalizedBox,
@@ -293,6 +330,7 @@ export function isBoxDominatedByFace(
   return false;
 }
 
+/** Kiểm tra nhanh vật thể có nằm trên bàn tay hoặc vùng mặt học sinh hay không */
 export function isBoxOnStudentHandOrFace(
   box: NormalizedBox,
   handBoxes: HandGripRegion[],

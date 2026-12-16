@@ -1,3 +1,16 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/firestoreStorage.ts
+ * VAI TRÒ: Tầng truy xuất & đồng bộ dữ liệu thời gian thực với Cloud Firestore
+ *          (hồ sơ học sinh, phiên đo, cảnh báo, phân tích AI, vật thể & lời mời)
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Cấu hình mặc định & chuẩn hóa chuyển đổi dữ liệu StudentProfile
+ *   - PHẦN 2: Khởi tạo kho gốc người dùng & lắng nghe đồng bộ 6 collection thời gian thực
+ *   - PHẦN 3: Các hàm ghi/xóa CRUD cho cài đặt, học sinh, phiên đo, cảnh báo & phân tích
+ *   - PHẦN 4: Theo dõi vật thể phát hiện & quản lý lời mời cộng tác giáo viên qua Gmail
+ * ============================================================================
+ */
+
 import type { User } from 'firebase/auth';
 import {
   collection,
@@ -31,7 +44,13 @@ import type {
 } from '../types';
 import { db, handleFirestoreError, OperationType } from './firebaseClient';
 import { getObjectRole, getPrimaryObjectCategoryGroup } from './objectLabels';
+import { sanitizePhoneNumber } from './storageClient';
 
+// ============================================================================
+// PHẦN 1: CẤU HÌNH MẶC ĐỊNH & CHUẨN HÓA CHUYỂN ĐỔI DỮ LIỆU STUDENTPROFILE
+// ============================================================================
+
+/** Tạo bộ cài đặt mặc định cho tài khoản mới */
 export function createDefaultSettings(): AppSettings {
   return {
     className: 'Nhóm 1',
@@ -86,6 +105,7 @@ function serializeStudent(uid: string, s: StudentProfile, isCreate: boolean) {
     id: cleanId,
     ownerId: uid,
     name: (s.name || 'Học sinh mới').trim().slice(0, 64),
+    phoneNumber: sanitizePhoneNumber(s.phoneNumber),
     birthYear: Math.max(1950, Math.min(2035, Math.round(s.birthYear || 2014))),
     gender: (['Nam', 'Nữ', 'Khác'].includes(s.gender) ? s.gender : 'Khác') as StudentProfile['gender'],
     className: (s.className || 'Nhóm 1').trim().slice(0, 32),
@@ -154,6 +174,7 @@ function deserializeStudent(raw: Record<string, unknown>): StudentProfile {
   return {
     id: String(raw.id || ''),
     name: String(raw.name || ''),
+    phoneNumber: typeof raw.phoneNumber === 'string' ? sanitizePhoneNumber(raw.phoneNumber) : '',
     birthYear: Number(raw.birthYear || 2014),
     gender: (raw.gender as StudentProfile['gender']) || 'Khác',
     className: String(raw.className || 'Nhóm 1'),
@@ -201,6 +222,11 @@ function deserializeStudent(raw: Record<string, unknown>): StudentProfile {
   };
 }
 
+// ============================================================================
+// PHẦN 2: KHỞI TẠO KHO GỐC NGƯỜI DÙNG & LẮNG NGHE ĐỒNG BỘ 6 COLLECTION
+// ============================================================================
+
+/** Đảm bảo document gốc `users/{uid}` tồn tại trên Firestore khi người dùng đăng nhập lần đầu */
 export async function ensureUserRoot(user: User): Promise<void> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
@@ -238,6 +264,7 @@ export async function ensureUserRoot(user: User): Promise<void> {
   }
 }
 
+/** Đăng ký lắng nghe đồng bộ thời gian thực cả 6 nhánh dữ liệu (cài đặt, học sinh, phiên, cảnh báo, phân tích, vật thể) */
 export function subscribeUserStorage(
   targetOwnerUid: string,
   onChange: (next: StorageSnapshot) => void,
@@ -493,6 +520,11 @@ export function subscribeUserStorage(
   };
 }
 
+// ============================================================================
+// PHẦN 3: CÁC HÀM GHI/XÓA CRUD CHO CÀI ĐẶT, HỌC SINH, PHIÊN ĐO, CẢNH BÁO & PHÂN TÍCH
+// ============================================================================
+
+/** Cập nhật cài đặt lớp học, ngữ cảnh hoặc nhật ký hoạt động trên document gốc */
 export async function updateUserRoot(
   uid: string,
   patch: Partial<{
@@ -536,6 +568,7 @@ export async function updateStudentProfileFields(
     const serialized = serializeStudent(uid, student, false);
     await updateDoc(doc(db, 'users', uid, 'students', student.id), {
       name: serialized.name,
+      phoneNumber: serialized.phoneNumber,
       birthYear: serialized.birthYear,
       gender: serialized.gender,
       className: serialized.className,
@@ -699,6 +732,11 @@ export async function deleteAnalysisDoc(uid: string, analysisId: string): Promis
   }
 }
 
+// ============================================================================
+// PHẦN 4: THEO DÕI VẬT THỂ PHÁT HIỆN & QUẢN LÝ LỜI MỜI CỘNG TÁC GIÁO VIÊN
+// ============================================================================
+
+/** Thêm mới hoặc cập nhật thông tin một vật thể phát hiện được vào subcollection `objects` */
 export async function upsertDetectedObjectDoc(
   uid: string,
   params: {
@@ -843,6 +881,7 @@ function deserializeTeacherInvite(id: string, raw: Record<string, unknown>): Tea
   };
 }
 
+/** Đăng ký lắng nghe danh sách lời mời chia sẻ kho dữ liệu mà chủ kho đã gửi */
 export function subscribeSentTeacherInvites(
   ownerUid: string,
   onChange: (invites: TeacherInvite[]) => void,
@@ -896,6 +935,7 @@ export function subscribeReceivedTeacherInvites(
   );
 }
 
+/** Gửi lời mời chia sẻ kho dữ liệu lớp học qua địa chỉ Gmail của giáo viên đồng hành */
 export async function inviteTeacherByGmail(params: {
   ownerUser: User;
   className: string;

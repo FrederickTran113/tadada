@@ -1,3 +1,13 @@
+/**
+ * TỆP: src/lib/backgroundBot.ts
+ * VAI TRÒ: Trợ lý nền (Background Bot) đánh giá ngữ cảnh vật thể, tổng hợp hồ sơ học sinh và giao tiếp với AI Backend.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Kiểu dữ liệu & Đánh giá ngữ cảnh đồ vật (Học tập vs Trang trí vs Gia dụng vs Xao nhãng)
+ *   - PHẦN 2: Hàm toán học xu hướng, định dạng thời gian & dựng chuỗi timeline SEI/Cảnh báo
+ *   - PHẦN 3: Tính chữ ký thay đổi & Tự động viết mô tả thói quen từng học sinh / toàn lớp
+ *   - PHẦN 4: Xử lý lệnh chat cục bộ & Định dạng kết quả nhận diện đồ vật
+ *   - PHẦN 5: Điều phối gọi Gemini AI Backend & Tạo thông báo chatbox khi phát hiện vật thể
+ */
 import type {
   AiAnalysisReport,
   AiTimelinePoint,
@@ -31,6 +41,7 @@ import {
 } from './objectLabels';
 import { auth } from './firebaseClient';
 
+// PHẦN 1: Kiểu dữ liệu & Đánh giá ngữ cảnh đồ vật
 export interface ObjectContextSignals {
   category: string;
   labelVi?: string;
@@ -60,10 +71,10 @@ export interface BotObjectEvaluation {
 }
 
 /**
- * Chatbox AI Background Context Evaluator:
- * Determines (1) intrinsic role (study / decor / household / ambiguous / distractor),
- * (2) whether the student is actively using/interacting with it,
- * (3) how it is being used -> final conclusion on whether it causes distraction.
+ * Bộ đánh giá ngữ cảnh đồ vật chạy nền:
+ * Xác định (1) vai trò bản chất (học tập / trang trí / gia dụng / đa năng / gây xao nhãng),
+ * (2) học sinh có đang cầm hoặc nhìn trực tiếp vào vật đó không,
+ * (3) kết luận cuối cùng xem vật thể có gây mất tập trung hay không.
  */
 export function evaluateObjectContextWithBot(signals: ObjectContextSignals): BotObjectEvaluation {
   const lang: Lang = signals.lang || 'vi';
@@ -82,7 +93,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     !signals.nearFaceOrMouth &&
     !signals.gazeDirectedAtObject;
 
-  // 1. Decor items (Chậu cây, Bức tranh, Lọ hoa, Nến trang trí...) -> Safe background decor
+  // Mục 1.1: Nhóm đồ trang trí nền (chậu cây, bức tranh, lọ hoa...) -> Luôn an toàn
   if (role === 'decor') {
     return {
       category: cat,
@@ -99,7 +110,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     };
   }
 
-  // 2. Household items (Đèn bàn, Ghế, Đồng hồ treo tường, Bình nước, Cốc nước, Quạt, TV...)
+  // Mục 1.2: Nhóm đồ gia dụng (đèn bàn, ghế, bình nước, cốc, quạt, TV...)
   if (role === 'household') {
     if (cat === 'tv' && signals.gazeDirectedAtObject && !signals.hasStudyToolsNearby) {
       return {
@@ -138,7 +149,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     };
   }
 
-  // 2.5 Unknown electronic device / insufficient visual evidence -> NEVER penalize or alert
+  // Mục 1.3: Thiết bị điện tử chưa đủ chứng cứ phân loại -> KHÔNG phạt hay cảnh báo nhầm
   if (
     cat === 'unknown electronic device' ||
     signals.fineGrainedClass === 'UNKNOWN_ELECTRONIC_DEVICE' ||
@@ -163,7 +174,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     };
   }
 
-  // 3. Explicit Study Tools (Bút, Sách, Vở, Thước, Máy tính cầm tay, USB, Chuột, Ba lô, Kéo, Dập ghim...)
+  // Mục 1.4: Dụng cụ học tập chính thức (bút, sách, vở, thước, máy tính cầm tay...)
   if (role === 'study') {
     const activeStudy = Boolean(
       signals.nearHandPinch || signals.studentHeadDownOrFocused || signals.gazeDirectedAtObject
@@ -190,7 +201,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     };
   }
 
-  // 4. Dual-purpose devices: Laptop & Máy tính bảng (Study vs Entertainment)
+  // Mục 1.5: Thiết bị đa năng (Laptop & Máy tính bảng: phân biệt học tập hay giải trí)
   if (role === 'ambiguous') {
     const handheldLandscapeGaming =
       cat === 'tablet' && signals.nearHandPinch && aspect >= 1.28 && !signals.hasStudyToolsNearby;
@@ -241,7 +252,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     };
   }
 
-  // 5. Explicit Distractors (Phone, Earbuds, Headphones, Smartwatch, Toys, Snacks, Comics, Mirror...)
+  // Mục 1.6: Nhóm vật dễ gây xao nhãng (điện thoại, tai nghe, đồ chơi, đồ ăn vặt...)
   const isWearable = cat === 'wireless earbuds' || cat === 'headphones' || cat === 'smartwatch' || cat === 'watch';
   const isToyOrPlush = [
     'teddy bear',
@@ -256,7 +267,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     'puzzle toy',
   ].includes(cat);
 
-  // Smartwatch worn passively on wrist while hands & eyes are NOT checking it -> Safe
+  // Đồng hồ thông minh đeo trên cổ tay nhưng học sinh không nhìn và không chạm tay -> An toàn
   if ((cat === 'smartwatch' || cat === 'watch') && signals.nearWrist && !signals.gazeDirectedAtObject && !signals.nearHandPinch) {
     return {
       category: cat,
@@ -273,7 +284,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
     };
   }
 
-  // Toy/plushie/unused item resting quietly on far background shelf (not held, not gazed at)
+  // Đồ chơi / vật nhỏ đặt xa trên kệ nền phía sau (không cầm, không nhìn) -> Không tính xao nhãng
   if (isSmallBackgroundEdge && cat !== 'cell phone' && cat !== 'game console') {
     return {
       category: cat,
@@ -336,6 +347,7 @@ export function evaluateObjectContextWithBot(signals: ObjectContextSignals): Bot
   };
 }
 
+// PHẦN 2: Hàm toán học xu hướng, định dạng thời gian & dựng chuỗi timeline SEI/Cảnh báo
 const AUTO_EVAL_NOTE_PREFIX_VI = '[Bot tự đánh giá] ';
 const AUTO_EVAL_NOTE_PREFIX_EN = '[Bot Auto-Eval] ';
 
@@ -487,6 +499,7 @@ export function buildTimelinePointsWithAlerts(
   });
 }
 
+// PHẦN 3: Tính chữ ký thay đổi & Tự động viết mô tả thói quen từng học sinh / toàn lớp
 export function computeStudentEvalSignature(
   student: StudentProfile,
   sessions: MeasurementSession[],
@@ -599,7 +612,7 @@ export function evaluateStudentForStorage(params: {
     ? Math.round(stSessions.reduce((a, s) => a + s.avgDistanceCm, 0) / stSessions.length)
     : student.habitBaseline.preferredDistanceCm;
 
-  // Peak window & context
+  // Mục 3.1: Xác định khung giờ & ngữ cảnh đạt phong độ cao nhất
   const bestSession =
     stSessions.length > 0
       ? [...stSessions].sort((a, b) => b.avgSei - a.avgSei)[0]
@@ -627,7 +640,7 @@ export function evaluateStudentForStorage(params: {
     .map((o) => `${o.labelVi} (${o.detectionCount}x)`)
     .join(', ');
 
-  // Level descriptor
+  // Mục 3.2: Mô tả cấp độ tập trung và xu hướng qua các phiên
   const tierDescVi =
     focusScoreAvg >= 82
       ? 'tập trung rất tốt và ổn định'
@@ -664,7 +677,7 @@ export function evaluateStudentForStorage(params: {
           ? 'fluctuating between sessions'
           : 'holding steady';
 
-  // Extract concise behavior tags
+  // Mục 3.3: Trích xuất thẻ hành vi nổi bật (tối đa 8 thẻ)
   const extractedTags: string[] = [];
   if (focusScoreAvg >= 80) extractedTags.push(lang === 'en' ? 'High Focus' : 'Tập trung cao');
   else if (focusScoreAvg > 0 && focusScoreAvg < 62) extractedTags.push(lang === 'en' ? 'Needs Check-in' : 'Cần nhắc tập trung');
@@ -768,7 +781,7 @@ export function evaluateStudentForStorage(params: {
             : ''
         }`;
 
-  // Refresh the single bot auto-evaluation note inside habitNotes (keep user notes intact)
+  // Làm mới dòng ghi chú tự động duy nhất trong habitNotes (giữ nguyên ghi chú của giáo viên)
   const cleanedUserNotes = (student.habitBaseline.habitNotes || []).filter(
     (n) => !n.startsWith(AUTO_EVAL_NOTE_PREFIX_VI) && !n.startsWith(AUTO_EVAL_NOTE_PREFIX_EN)
   );
@@ -891,6 +904,7 @@ export function evaluateRosterOverall(storage: StorageSnapshot): AiAnalysisRepor
   };
 }
 
+// PHẦN 4: Xử lý lệnh chat cục bộ & Định dạng kết quả nhận diện đồ vật
 export function processBackgroundBotCommand(params: {
   query: string;
   storage: StorageSnapshot;
@@ -901,7 +915,7 @@ export function processBackgroundBotCommand(params: {
   const lang = storage.settings.lang;
   const q = query.trim().toLowerCase();
 
-  // Match mentioned student by name or ID, fallback to selectedTargetId
+  // Tìm học sinh được nhắc trong câu hỏi theo tên hoặc mã, nếu không có thì lấy đối tượng đang chọn
   const mentionedStudent =
     storage.students.find(
       (s) => q.includes(s.name.toLowerCase()) || q.includes(s.id.toLowerCase())
@@ -973,7 +987,7 @@ export function processBackgroundBotCommand(params: {
     q.includes('object');
 
   if (wantsObjects) {
-    // Prefer real-time tracked frame objects if camera/simulation is active, supplemented by Storage records
+    // Ưu tiên danh sách vật thể trực tiếp từ khung hình camera/mô phỏng, kết hợp với dữ liệu đã lưu trong Storage
     const activeLive = liveDetectedObjects.filter((o) => o.category !== 'person');
     if (activeLive.length > 0) {
       const liveLines = activeLive.map((o, idx) => {
@@ -1079,7 +1093,7 @@ export function processBackgroundBotCommand(params: {
     };
   }
 
-  // Overall roster evaluation / chart / batch storage write
+  // Đánh giá tổng thể cả lớp / vẽ biểu đồ / ghi hàng loạt vào Storage
   const overall = evaluateRosterOverall(storage);
   return {
     replyText: wantsWriteStorage
@@ -1140,6 +1154,7 @@ export function formatRecognizedObjectsReply(items: BotDetectedItem[], lang: Lan
   return `${header}\n${lines.join('\n')}`;
 }
 
+// PHẦN 5: Điều phối gọi Gemini AI Backend & Tạo thông báo chatbox khi phát hiện vật thể
 export function buildInteractionSignature(
   context: Pick<
     ObjectInteractionContext,

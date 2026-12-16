@@ -1,9 +1,23 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/dataExportImport.ts
+ * VAI TRÒ: Xuất dữ liệu học sinh, phiên đo, cảnh báo ra CSV/JSON và nhập gộp dữ liệu
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Tải xuống tệp CSV chuẩn UTF-8 BOM & xuất từng bảng dữ liệu
+ *   - PHẦN 2: Sao lưu toàn bộ kho lưu trữ dưới dạng tệp JSON
+ *   - PHẦN 3: Đọc tệp CSV/JSON tải lên và gộp an toàn vào snapshot hiện tại
+ * ============================================================================
+ */
+
 import type { StorageSnapshot, StudentProfile, MeasurementSession, AlertRecord } from '../types';
 import { escapeCsvCell, parseCsvRows } from './csvUtils';
+import { sanitizePhoneNumber } from './storageClient';
 
-/**
- * Helper to export data to a CSV file with UTF-8 BOM so Excel opens Vietnamese characters correctly.
- */
+// ============================================================================
+// PHẦN 1: TẢI XUỐNG TỆP CSV CHUẨN UTF-8 BOM & XUẤT TỪNG BẢNG DỮ LIỆU
+// ============================================================================
+
+/** Kích hoạt tải xuống tệp CSV kèm UTF-8 BOM để Excel hiển thị đúng tiếng Việt có dấu */
 export function downloadCsvFile(filename: string, csvContent: string) {
   const bom = '\uFEFF';
   const blob = new Blob([bom + csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -17,11 +31,9 @@ export function downloadCsvFile(filename: string, csvContent: string) {
   URL.revokeObjectURL(url);
 }
 
-/**
- * Export Students to CSV
- */
+/** Xuất danh sách hồ sơ học sinh ra tệp CSV */
 export function exportStudentsCsv(students: StudentProfile[]) {
-  const headers = ['ID', 'Ho ten', 'Nam sinh', 'Gioi tinh', 'Lop', 'So phien do', 'SEI trung binh', 'Tong xao nhang', 'So canh bao'];
+  const headers = ['ID', 'Ho ten', 'Nam sinh', 'Gioi tinh', 'Lop', 'So phien do', 'SEI trung binh', 'Tong xao nhang', 'So canh bao', 'So dien thoai'];
   const rows = students.map((s) => [
     escapeCsvCell(s.id),
     escapeCsvCell(s.name),
@@ -32,14 +44,13 @@ export function exportStudentsCsv(students: StudentProfile[]) {
     s.stats.avgSei,
     s.stats.totalDistractions,
     s.stats.alertCount,
+    escapeCsvCell(sanitizePhoneNumber(s.phoneNumber)),
   ]);
   const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
   downloadCsvFile(`Danh_sach_hoc_sinh_${new Date().toISOString().slice(0, 10)}.csv`, csv);
 }
 
-/**
- * Export Sessions to CSV
- */
+/** Xuất lịch sử các phiên đo tập trung ra tệp CSV */
 export function exportSessionsCsv(sessions: MeasurementSession[]) {
   const headers = ['ID Phien', 'ID Hoc sinh', 'Ten hoc sinh', 'Lop', 'Bat dau', 'Ket thuc', 'SEI trung binh', 'Xao nhang trong phien', 'Canh bao'];
   const rows = sessions.map((sess) => [
@@ -57,9 +68,7 @@ export function exportSessionsCsv(sessions: MeasurementSession[]) {
   downloadCsvFile(`Lich_su_phien_do_${new Date().toISOString().slice(0, 10)}.csv`, csv);
 }
 
-/**
- * Export Alerts to CSV
- */
+/** Xuất nhật ký cảnh báo hành vi ra tệp CSV */
 export function exportAlertsCsv(alerts: AlertRecord[]) {
   const headers = ['ID Canh bao', 'ID Hoc sinh', 'Ten hoc sinh', 'Loai', 'Muc do', 'Noi dung', 'Thoi gian', 'Da xem'];
   const rows = alerts.map((a) => [
@@ -76,9 +85,11 @@ export function exportAlertsCsv(alerts: AlertRecord[]) {
   downloadCsvFile(`Danh_sach_canh_bao_${new Date().toISOString().slice(0, 10)}.csv`, csv);
 }
 
-/**
- * Export Full Storage to JSON or CSV backup
- */
+// ============================================================================
+// PHẦN 2: SAO LƯU TOÀN BỘ KHO LƯU TRỮ DƯỚI DẠNG TỆP JSON
+// ============================================================================
+
+/** Đóng gói và tải xuống toàn bộ snapshot lưu trữ dưới dạng JSON */
 export function exportFullStorageJson(storage: StorageSnapshot) {
   const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(storage, null, 2));
   const downloadAnchor = document.createElement('a');
@@ -89,9 +100,11 @@ export function exportFullStorageJson(storage: StorageSnapshot) {
   downloadAnchor.remove();
 }
 
-/**
- * Parse uploaded file (CSV or JSON) and merge into current storage
- */
+// ============================================================================
+// PHẦN 3: ĐỌC TỆP CSV/JSON TẢI LÊN VÀ GỘP AN TOÀN VÀO SNAPSHOT HIỆN TẠI
+// ============================================================================
+
+/** Phân tích tệp CSV hoặc JSON người dùng tải lên và hợp nhất vào kho dữ liệu hiện có */
 export async function parseAndMergeUploadedFile(file: File, currentStorage: StorageSnapshot): Promise<StorageSnapshot> {
   const text = await file.text();
   const next: StorageSnapshot = JSON.parse(JSON.stringify(currentStorage));
@@ -131,7 +144,7 @@ export async function parseAndMergeUploadedFile(file: File, currentStorage: Stor
     }
   }
 
-  // Handle RFC-4180 CSV import
+  // Xử lý nhập dữ liệu từ file CSV chuẩn RFC-4180
   const rows = parseCsvRows(text);
   if (rows.length < 2) {
     throw new Error('File CSV không có dữ liệu hợp lệ');
@@ -148,6 +161,7 @@ export async function parseAndMergeUploadedFile(file: File, currentStorage: Stor
           next.students.push({
             id: `ST_${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
             name,
+            phoneNumber: sanitizePhoneNumber(cols[9]),
             birthYear: parseInt(cols[2]) || 2012,
             gender: cols[3] === 'Nam' || cols[3] === 'Nữ' ? cols[3] : 'Khác',
             className: cols[4] || 'Lớp 6A',

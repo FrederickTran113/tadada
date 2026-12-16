@@ -1,13 +1,51 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/storageClient.ts
+ * VAI TRÒ: Khởi tạo hồ sơ học sinh mặc định, cập nhật baseline thói quen sau mỗi phiên đo,
+ *          phát âm thanh cảnh báo Web Audio và xuất dữ liệu CSV nhanh
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khởi tạo hồ sơ học sinh & tính toán lại baseline thói quen cá nhân
+ *   - PHẦN 2: Phát âm thanh cảnh báo qua Web Audio API dùng chung
+ *   - PHẦN 3: Tiện ích tải file & chuyển đổi danh sách học sinh/phiên đo sang CSV
+ * ============================================================================
+ */
+
 import type {
   Gender,
   MeasurementSession,
   StudentProfile,
 } from '../types';
 
+// ============================================================================
+// PHẦN 1: KHỞI TẠO HỒ SƠ HỌC SINH & TÍNH TOÁN LẠI BASELINE THÓI QUEN CÁ NHÂN
+// ============================================================================
+
+/** Độ dài và định dạng hợp lệ dùng chung cho số điện thoại lưu trong Storage (đồng bộ với Firestore Rules) */
+export const PHONE_NUMBER_MAX_LENGTH = 24;
+export const PHONE_NUMBER_PATTERN = /^[+0-9().\s-]{0,24}$/;
+
+/** Chuẩn hóa chuỗi số điện thoại nhập tay, loại bỏ ký tự không hợp lệ và giới hạn 24 ký tự */
+export function sanitizePhoneNumber(raw?: string): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/[^+0-9().\s-]/g, '')
+    .slice(0, PHONE_NUMBER_MAX_LENGTH)
+    .trim();
+}
+
+/** Kiểm tra chuỗi số điện thoại nhập tay (cho phép để trống hoặc khớp định dạng chuẩn) */
+export function isValidPhoneNumberInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length <= PHONE_NUMBER_MAX_LENGTH && PHONE_NUMBER_PATTERN.test(trimmed);
+}
+
+/** Khởi tạo một hồ sơ StudentProfile mới với các ngưỡng thói quen mặc định an toàn */
 export function createNewStudent(
   name: string,
   opts?: {
     id?: string;
+    phoneNumber?: string;
     birthYear?: number;
     gender?: Gender;
     className?: string;
@@ -22,6 +60,7 @@ export function createNewStudent(
   return {
     id,
     name: name.trim().slice(0, 64) || 'Người dùng mới',
+    phoneNumber: sanitizePhoneNumber(opts?.phoneNumber),
     birthYear: opts?.birthYear || 2014,
     gender: opts?.gender || 'Khác',
     className: (opts?.className || 'Nhóm 1').trim().slice(0, 32),
@@ -68,8 +107,8 @@ export function createNewStudent(
 }
 
 /**
- * Recompute a student's personal habit baseline after saving a session.
- * Requires >= 5 sessions and >= 10 valid minutes to mark baseline as `ready`.
+ * Tính toán lại đường cơ sở thói quen cá nhân của học sinh sau khi lưu phiên đo.
+ * Yêu cầu từ 5 phiên trở lên và tối thiểu 10 phút hợp lệ để đánh dấu `ready`.
  */
 export function applySessionToStudent(
   student: StudentProfile,
@@ -132,8 +171,13 @@ export function applySessionToStudent(
   };
 }
 
+// ============================================================================
+// PHẦN 2: PHÁT ÂM THANH CẢNH BÁO QUA WEB AUDIO API DÙNG CHUNG
+// ============================================================================
+
 let sharedAudioCtx: AudioContext | null = null;
 
+/** Lấy hoặc khởi tạo AudioContext dùng chung để tránh tạo nhiều luồng âm thanh */
 function getSharedAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
   const AudioCtx =
@@ -146,6 +190,7 @@ function getSharedAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
+/** Phát tiếng bíp cảnh báo nhẹ với tần số theo cấp độ (1: thấp, 2: vừa, 3: cao) */
 export function playAlertBeep(level: 1 | 2 | 3 = 2): void {
   try {
     const ctx = getSharedAudioContext();
@@ -166,16 +211,21 @@ export function playAlertBeep(level: 1 | 2 | 3 = 2): void {
         osc.disconnect();
         gain.disconnect();
       } catch {
-        // Ignore cleanup noise
+        // Bỏ qua lỗi dọn tài nguyên nút âm thanh
       }
     };
     osc.start();
     osc.stop(ctx.currentTime + 0.24);
   } catch {
-    // Ignore audio context autoplay blocks
+    // Bỏ qua nếu trình duyệt chặn tự động phát âm thanh
   }
 }
 
+// ============================================================================
+// PHẦN 3: TIỆN ÍCH TẢI FILE & CHUYỂN ĐỔI DANH SÁCH HỌC SINH/PHIÊN ĐO SANG CSV
+// ============================================================================
+
+/** Tạo URL tải xuống tệp bất kỳ từ chuỗi nội dung và kiểu MIME */
 export function downloadFile(filename: string, content: string, mime: string): void {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -188,6 +238,7 @@ export function downloadFile(filename: string, content: string, mime: string): v
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+/** Chuyển danh sách hồ sơ học sinh sang chuỗi CSV có UTF-8 BOM */
 export function studentsToCsv(students: StudentProfile[]): string {
   const header = [
     'student_id',
@@ -202,6 +253,7 @@ export function studentsToCsv(students: StudentProfile[]): string {
     'total_distractions',
     'alerts_5x',
     'habit_ready',
+    'phone_number',
   ];
   const rows = students.map((s) =>
     [
@@ -217,11 +269,13 @@ export function studentsToCsv(students: StudentProfile[]): string {
       s.stats.totalDistractions,
       s.stats.alertCount,
       s.habitBaseline.ready ? 'ready' : 'learning',
+      `"${sanitizePhoneNumber(s.phoneNumber).replace(/"/g, '""')}"`,
     ].join(',')
   );
   return '\ufeff' + [header.join(','), ...rows].join('\n');
 }
 
+/** Chuyển danh sách phiên đo tập trung sang chuỗi CSV có UTF-8 BOM */
 export function sessionsToCsv(sessions: MeasurementSession[]): string {
   const header = [
     'session_id',

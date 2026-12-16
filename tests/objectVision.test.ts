@@ -1,3 +1,11 @@
+// ============================================================================
+// KIỂM THỬ NHẬN DIỆN VẬT THỂ 3 VÙNG & PHÂN LOẠI LAI (OBJECT VISION TESTS)
+// Gồm các phần:
+//   PHẦN 1: Kiểm thử cổng vùng tương tác (Tay, Mặt, Bàn học)
+//   PHẦN 2: Kiểm thử phân loại Rubik, Máy tính cầm tay và Bút/Thước
+//   PHẦN 3: Kiểm thử xác thực đa khung hình & Chống nhận nhầm mặt thành máy tính
+// ============================================================================
+
 import { describe, expect, it } from 'vitest';
 import {
   classifyObjectInteractionZone,
@@ -14,8 +22,9 @@ import {
   createTemporalTrackerState,
 } from '../src/lib/temporalObjectTracker';
 
-describe('Object detection ROI gate & hybrid classification', () => {
-  it('allows objects on student hand grip or face zone while rejecting background wall clutter', () => {
+describe('Cổng ROI vật thể & phân loại lai đa tín hiệu', () => {
+  // PHẦN 1: Kiểm thử vùng tay/mặt và loại nhiễu nền tường
+  it('chấp nhận vật thể trên tay hoặc vùng mặt và loại bỏ nhiễu treo tường', () => {
     const fakeHand = Array.from({ length: 21 }, (_, idx) => ({
       x: 0.35 + (idx % 5) * 0.015,
       y: 0.62 + Math.floor(idx / 5) * 0.015,
@@ -35,7 +44,8 @@ describe('Object detection ROI gate & hybrid classification', () => {
     expect(isBoxOnStudentHandOrFace(posterOnWall, handBoxes, faceZones)).toBe(false);
   });
 
-  it('classifies Rubik cube as Toy distractor via surface/ImageNet clues', () => {
+  // PHẦN 2: Kiểm thử phân biệt Khối Rubik, Máy tính cầm tay & Điện thoại
+  it('nhận diện Khối Rubik là Đồ chơi gây xao nhãng qua bề mặt màu & ImageNet', () => {
     const resolved = resolveHybridObjectCategory({
       cocoCategories: [{ categoryName: 'sports ball', score: 0.56 }],
       normBox: { x: 0.4, y: 0.55, width: 0.14, height: 0.14 },
@@ -68,7 +78,7 @@ describe('Object detection ROI gate & hybrid classification', () => {
     expect(botVerdict.isBeingUsed).toBe(true);
   });
 
-  it('separates handheld calculator (study safe) from smartphone (distractor)', () => {
+  it('tách biệt Máy tính cầm tay (học tập an toàn) khỏi Điện thoại thông minh', () => {
     const calcResolved = resolveHybridObjectCategory({
       cocoCategories: [{ categoryName: 'cell phone', score: 0.48 }],
       normBox: { x: 0.42, y: 0.58, width: 0.11, height: 0.17 },
@@ -101,7 +111,7 @@ describe('Object detection ROI gate & hybrid classification', () => {
     expect(botSafe.primaryGroup).toBe('study_tool');
   });
 
-  it('prevents pen/pencil in hand from being mislabeled as phone and stabilizes temporal voting', () => {
+  it('ngăn bút trên tay bị nhận nhầm thành điện thoại và giữ ổn định nhãn qua nhiều khung hình', () => {
     const penResolved = resolveHybridObjectCategory({
       cocoCategories: [{ categoryName: 'remote', score: 0.34 }],
       normBox: { x: 0.45, y: 0.62, width: 0.04, height: 0.24 },
@@ -140,7 +150,7 @@ describe('Object detection ROI gate & hybrid classification', () => {
     );
     expect(t1[0].category).toBe('calculator');
 
-    // Single noisy low-confidence frame flipping to cell phone should be smoothed away
+    // Một khung hình nhiễu độ tin cậy thấp nhảy sang điện thoại phải bị bộ lọc thời gian triệt tiêu
     const t2 = applyTemporalObjectVoting(
       tracker,
       [
@@ -161,7 +171,8 @@ describe('Object detection ROI gate & hybrid classification', () => {
     expect(t2[0].category).toBe('calculator');
   });
 
-  it('recognizes objects on inferred desk study zone while filtering ceiling/wall noise', () => {
+  // PHẦN 3: Kiểm thử vùng bàn học, xác thực đa khung hình & chặn mặt người
+  it('nhận diện đồ vật trên vùng bàn học suy luận và loại bỏ nhiễu trần/tường', () => {
     const fakeFace = Array.from({ length: 15 }, (_, idx) => ({
       x: 0.44 + (idx % 3) * 0.04,
       y: 0.22 + Math.floor(idx / 3) * 0.04,
@@ -178,10 +189,10 @@ describe('Object detection ROI gate & hybrid classification', () => {
     expect(classifyObjectInteractionZone(hugeBackgroundWall, [], faceZones, deskZones)).toBeNull();
   });
 
-  it('suppresses 1-frame weak object noise and emits after multi-frame confirmation with EMA box smoothing', () => {
+  it('chặn nhiễu 1 khung hình và chỉ phát nhãn sau khi xác thực đa khung hình kèm làm mượt EMA', () => {
     const tracker = createTemporalTrackerState();
 
-    // Frame 1: uncertain single frame (conf 0.52) is held back until confirmed on frame 2
+    // Khung hình 1: tín hiệu đơn lẻ chưa chắc chắn (conf 0.52) được giữ lại chờ xác nhận ở khung 2
     const frame1 = applyTemporalObjectVoting(
       tracker,
       [
@@ -201,7 +212,7 @@ describe('Object detection ROI gate & hybrid classification', () => {
     );
     expect(frame1).toHaveLength(0);
 
-    // Frame 2: second vote confirms the desk book with smoothed coordinates
+    // Khung hình 2: xác nhận đủ số khung và làm mượt tọa độ khung bao bằng EMA
     const frame2 = applyTemporalObjectVoting(
       tracker,
       [
@@ -227,20 +238,20 @@ describe('Object detection ROI gate & hybrid classification', () => {
     expect(frame2[0].bbox.x).toBeLessThan(0.38);
   });
 
-  it('rejects human faces from being detected as scientific calculators via skin & face-dominance guards', () => {
+  it('chặn nhận nhầm khuôn mặt người thành máy tính khoa học nhờ bộ lọc da & chiếm mặt', () => {
     const fakeFace = Array.from({ length: 15 }, (_, idx) => ({
       x: 0.42 + (idx % 3) * 0.04,
       y: 0.24 + Math.floor(idx / 3) * 0.04,
     }));
     const faceZones = computeFaceZones([fakeFace]);
 
-    // A detection covering the student's face box must be flagged as dominated by face
+    // Khung bao phủ đúng khuôn mặt học sinh phải bị đánh dấu chiếm mặt
     const faceSizedBox = { x: 0.40, y: 0.21, width: 0.14, height: 0.16 };
     const objectNextToHand = { x: 0.25, y: 0.60, width: 0.12, height: 0.16 };
     expect(isBoxDominatedByFace(faceSizedBox, faceZones)).toBe(true);
     expect(isBoxDominatedByFace(objectNextToHand, faceZones)).toBe(false);
 
-    // Noisy COCO + noisy ImageNet 'scientific calculator' (0.09) on skin-heavy face ROI must NOT yield 'calculator'
+    // Điểm nhiễu ImageNet 'scientific calculator' (0.09) trên vùng da mặt tuyệt đối không được ra 'calculator'
     const skinFaceResult = resolveHybridObjectCategory({
       cocoCategories: [{ categoryName: 'remote', score: 0.24 }],
       normBox: faceSizedBox,

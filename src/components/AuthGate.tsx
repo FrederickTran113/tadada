@@ -1,3 +1,11 @@
+/**
+ * TỆP: src/components/AuthGate.tsx
+ * VAI TRÒ: Cổng đăng nhập Google trước khi vào không gian làm việc Cloud Firestore.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khai báo Props và trạng thái nút đăng nhập / giao diện
+ *   - PHẦN 2: Giao diện giới thiệu tính năng sản phẩm (cột trái)
+ *   - PHẦN 3: Khung đăng nhập Google & mở chia sẻ mã QR (cột phải)
+ */
 import { useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
@@ -12,6 +20,7 @@ import {
 } from 'lucide-react';
 import { GlassButton } from './GlassTouch';
 
+// PHẦN 1: Khai báo Props và trạng thái nút đăng nhập / giao diện
 interface AuthGateProps {
   onSignIn: () => Promise<void>;
   onOpenShare: () => void;
@@ -46,7 +55,7 @@ export function AuthGate({
 
   return (
     <div className="min-h-dvh flex flex-col justify-center items-center px-4 py-8 sm:py-12 relative overflow-hidden">
-      {/* Subtle AI Ambient Glow */}
+      {/* Hiệu ứng quầng sáng nền nhẹ cho màn hình đăng nhập */}
       <div aria-hidden="true" className="fixed inset-0 -z-10 pointer-events-none">
         <div className="absolute -top-28 -left-28 w-[420px] h-[420px] rounded-full bg-blue-500/15 dark:bg-blue-500/20 blur-3xl" />
         <div className="absolute -bottom-28 -right-28 w-[440px] h-[440px] rounded-full bg-cyan-400/12 dark:bg-cyan-500/15 blur-3xl" />
@@ -58,7 +67,7 @@ export function AuthGate({
         transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch"
       >
-        {/* Left: Product Capability Showcase */}
+        {/* PHẦN 2: Cột trái giới thiệu các năng lực cốt lõi của hệ thống */}
         <div className="lg:col-span-7 glass-panel rounded-3xl p-7 sm:p-9 flex flex-col justify-between gap-8">
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-3">
@@ -121,7 +130,7 @@ export function AuthGate({
           </div>
         </div>
 
-        {/* Right: Google Sign-In Panel */}
+        {/* PHẦN 3: Cột phải chứa cổng đăng nhập Google và nút chia sẻ QR */}
         <div className="lg:col-span-5 glass-panel rounded-3xl p-7 sm:p-9 flex flex-col justify-between gap-6">
           <div className="space-y-3">
             <div className="text-xs font-semibold uppercase tracking-wider text-blue-600 dark:text-cyan-400">

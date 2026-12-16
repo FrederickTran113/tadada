@@ -1,3 +1,18 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/visionEngine.ts
+ * VAI TRÒ: Bộ máy phân tích sinh trắc học khuôn mặt (EAR, MAR, Tư thế đầu, Hướng nhìn),
+ *          làm mượt One-Euro, bám vết & gán danh tính 1-1 và vẽ lớp phủ Canvas
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Chỉ số mốc khuôn mặt, ngưỡng hành vi & cấu hình độ nhạy
+ *   - PHẦN 2: Bộ lọc làm mượt One-Euro cho lưới khuôn mặt và khung bao hiển thị
+ *   - PHẦN 3: Tính toán sinh trắc học mắt/miệng/tư thế đầu 3D & đặc trưng nhận diện
+ *   - PHẦN 4: Theo dõi không gian bền vững & ghép đôi danh tính 1-1 tối ưu toàn cục
+ *   - PHẦN 5: Đánh giá giữ trạng thái ngáp/nhắm mắt/cúi đầu/quay mặt & chấm điểm SEI
+ *   - PHẦN 6: Vẽ lớp phủ Canvas (Vật thể, Khung mặt, Lưới điểm & Nhãn) + Mô phỏng
+ * ============================================================================
+ */
+
 import type {
   AlertType,
   ClassContextId,
@@ -6,6 +21,11 @@ import type {
   StudentProfile,
 } from '../types';
 
+// ============================================================================
+// PHẦN 1: CHỈ SỐ MỐC KHUÔN MẶT, NGƯỠNG HÀNH VI & CẤU HÌNH ĐỘ NHẠY
+// ============================================================================
+
+/** Tọa độ chuẩn hóa một điểm mốc khuôn mặt (x, y từ 0..1; z là độ sâu tương đối) */
 export interface LandmarkPoint {
   x: number;
   y: number;
@@ -24,18 +44,19 @@ const EYE_RING_INDICES = [...LEFT_EYE, ...RIGHT_EYE];
 const MOUTH_RING_INDICES = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308];
 
 export const DISTRACTOR_OBJECT_HOLD_TARGET_MS = 2000;
-export const HEAD_DOWN_HOLD_TARGET_MS = 180000; // 3 minutes continuous head down during lecture/qa = distraction
+export const HEAD_DOWN_HOLD_TARGET_MS = 180000; // Cúi đầu liên tục 3 phút trong tiết giảng/hỏi đáp = mất tập trung
 export const DEFAULT_LOOK_AWAY_YAW_DEG = 35;
 export const DEFAULT_LOOK_AWAY_UP_PITCH_DEG = 28;
 export const DEFAULT_HEAD_DOWN_PITCH_DEG = 35;
 
+/** Tính ngưỡng góc quay/cúi/ngửa đầu theo hồ sơ thói quen, độ nhạy và ngữ cảnh lớp học */
 export function resolveHeadPoseThresholds(params: {
   baseline?: StudentProfile['habitBaseline'];
   sensitivity: number;
   context: ClassContextId;
 }): { yawLimit: number; headDownPitchLimit: number; lookUpPitchLimit: number } {
   const { baseline, sensitivity, context } = params;
-  // Calibrated around ~35° so minor screen glances are not falsely penalized while clear turns/bows trigger reliably
+  // Hiệu chỉnh quanh ~35° để liếc nhẹ màn hình không bị phạt oan, còn quay hẳn hoặc gục đầu vẫn bắt chính xác
   const sensMult = [1.12, 1.0, 0.94, 0.88][sensitivity] ?? 1.0;
   const baseYaw = Math.max(DEFAULT_LOOK_AWAY_YAW_DEG, baseline?.thrLookYaw ?? DEFAULT_LOOK_AWAY_YAW_DEG);
   const basePitch = Math.max(DEFAULT_HEAD_DOWN_PITCH_DEG, baseline?.thrLookPitch ?? DEFAULT_HEAD_DOWN_PITCH_DEG);
@@ -79,6 +100,10 @@ export function getFaceBoundsCenter(pts: LandmarkPoint[]): { cx: number; cy: num
   };
 }
 
+// ============================================================================
+// PHẦN 2: BỘ LỌC LÀM MƯỢT ONE-EURO CHO LƯỚI KHUÔN MẶT VÀ KHUNG BAO HIỂN THỊ
+// ============================================================================
+
 interface OneEuroPointState {
   x: number;
   y: number;
@@ -106,6 +131,7 @@ export interface FaceOverlayFilterEntry {
 
 export type FaceOverlaySmootherMap = Map<string, FaceOverlayFilterEntry>;
 
+/** Khởi tạo bộ lưu trạng thái làm mượt khung hiển thị khuôn mặt */
 export function createFaceOverlaySmootherState(): FaceOverlaySmootherMap {
   return new Map<string, FaceOverlayFilterEntry>();
 }
@@ -131,7 +157,7 @@ function stepOneEuroAxis(
   const delta = Math.abs(rawX - prevX);
   const cutoff = minCutoffHz + beta * Math.abs(edx);
   let a = oneEuroAlpha(cutoff, dtSec);
-  // Suppress sub-pixel micro-jitter softly when face is steady while still allowing slow drift
+  // Triệt tiêu nhiễu rung siêu nhỏ dưới mức pixel khi mặt đứng yên, nhưng vẫn theo kịp chuyển động chậm
   if (delta < deadZone) {
     a = Math.min(a, 0.045);
   } else if (delta < deadZone * 2) {
@@ -143,8 +169,8 @@ function stepOneEuroAxis(
 }
 
 /**
- * Ultra-smooth adaptive One-Euro + micro-jitter dead-zone filtering for rendered
- * 478 facial landmarks and face bounding boxes (kept separate from raw EAR/MAR biometric signals).
+ * Lọc làm mượt thích ứng One-Euro + vùng chết chống rung cho 478 điểm mốc
+ * và khung bao khuôn mặt khi vẽ overlay (giữ nguyên tín hiệu EAR/MAR thô để đo sinh trắc học).
  */
 export function smoothFacesForOverlay(params: {
   stateMap: FaceOverlaySmootherMap;
@@ -157,7 +183,7 @@ export function smoothFacesForOverlay(params: {
 } {
   const { stateMap, faces, faceTrackIds, nowMs } = params;
 
-  // Prune vanished tracks cleanly after 2.4s
+  // Dọn dẹp các track khuôn mặt đã biến mất quá 2.4 giây
   for (const [id, entry] of stateMap.entries()) {
     if (nowMs - entry.lastTimeMs > 2400) {
       stateMap.delete(id);
@@ -254,6 +280,11 @@ export function smoothFacesForOverlay(params: {
   return { smoothedFaces, smoothedBounds };
 }
 
+// ============================================================================
+// PHẦN 3: TÍNH TOÁN SINH TRẮC HỌC MẮT / MIỆNG / TƯ THẾ ĐẦU 3D & ĐẶC TRƯNG MẶT
+// ============================================================================
+
+/** Tính tỷ lệ mở mắt EAR (Eye Aspect Ratio) */
 export function computeEar(pts: LandmarkPoint[], indices: number[]): number {
   if (pts.length < 400) return 0.28;
   const [p1, p2, p3, p4, p5, p6] = indices.map((i) => pts[i]);
@@ -263,6 +294,7 @@ export function computeEar(pts: LandmarkPoint[], indices: number[]): number {
   return (v1 + v2) / (2 * h);
 }
 
+/** Tính tỷ lệ mở miệng MAR (Mouth Aspect Ratio) */
 export function computeMar(pts: LandmarkPoint[]): number {
   if (pts.length < 400) return 0.14;
   const top = pts[13];
@@ -274,10 +306,10 @@ export function computeMar(pts: LandmarkPoint[]): number {
 }
 
 /**
- * Hybrid 3D Z-depth + normalized nose–eye–chin geometric head pose estimator.
- * - Yaw (>0 right, <0 left): blends lateral nose offset vs eye/cheek midlines with 3D eye/cheek depth differential.
- * - Pitch (>0 head down, <0 head up): blends eye–nose–chin vertical ratios with 3D forehead–chin Z slope.
- * - Roll: outer eye corner tilt angle.
+ * Bộ ước lượng tư thế đầu lai 3D Z-depth + hình học mũi–mắt–cằm chuẩn hóa:
+ * - Yaw (>0 quay phải, <0 quay trái): kết hợp độ lệch ngang của mũi so với trục mắt/má và chênh lệch chiều sâu Z.
+ * - Pitch (>0 cúi đầu, <0 ngửa đầu): kết hợp tỷ lệ dọc mắt–mũi–cằm và độ dốc Z trán–cằm.
+ * - Roll: góc nghiêng nối hai đuôi mắt ngoài.
  */
 export function computeHeadPose(pts: LandmarkPoint[]): { yaw: number; pitch: number; roll: number } {
   if (pts.length < 460) return { yaw: 0, pitch: 0, roll: 0 };
@@ -365,7 +397,7 @@ export function computeDistanceCm(pts: LandmarkPoint[], frameW: number): number 
 }
 
 /**
- * Expression-invariant 24-ratio 3D structural facial signature (avoids blink/mouth noise).
+ * Trích xuất chữ ký cấu trúc xương mặt 3D gồm 24 tỷ lệ bất biến theo biểu cảm (tránh nhiễu khi chớp mắt/nói).
  */
 export function extractFaceSignature(pts: LandmarkPoint[]): number[] | null {
   if (!pts || pts.length < 460) return null;
@@ -456,6 +488,10 @@ export function studentDistanceToSig(sig: number[], student: StudentProfile): nu
   return 0.55 * minSample + 0.30 * centroidDist + 0.15 * cosDist;
 }
 
+// ============================================================================
+// PHẦN 4: THEO DÕI KHÔNG GIAN BỀN VỮNG & GHÉP ĐÔI DANH TÍNH 1-1 TOÀN CỤC
+// ============================================================================
+
 export interface PersistentSpatialTrack {
   trackId: string;
   cx: number;
@@ -480,8 +516,8 @@ export interface TrackedFaceAssignment {
 }
 
 /**
- * Assign persistent spatial Track IDs across frames so MediaPipe array reordering
- * never swaps identities, manual overrides, or per-person counters.
+ * Gán Track ID không gian bền vững qua từng khung hình để việc MediaPipe đổi thứ tự mảng
+ * không bao giờ làm tráo danh tính, ghi đè thủ công hay bộ đếm của từng người.
  */
 export function matchFacesToPersistentTracks(params: {
   faces: LandmarkPoint[][];
@@ -535,9 +571,9 @@ export function matchFacesToPersistentTracks(params: {
 }
 
 /**
- * Strict 1-to-1 global assignment between detected faces and stored StudentProfiles.
- * Uses global optimal bipartite matching (min-cost without replacement) for up to 10 faces
- * so adjacent students in 4–8 face scenes never swap or duplicate profiles.
+ * Ghép đôi toàn cục 1-1 nghiêm ngặt giữa các khuôn mặt phát hiện được và danh sách StudentProfile.
+ * Sử dụng thuật toán nhánh-cận tìm ghép cặp tối ưu (không trùng lặp) cho tối đa 10 mặt cùng lúc
+ * để các học sinh ngồi gần nhau trong cảnh 4–8 người không bị nhảy hay trùng tên.
  */
 export function assignFacesOneToOne(params: {
   faces: LandmarkPoint[][];
@@ -578,7 +614,7 @@ export function assignFacesOneToOne(params: {
   const assignedFaces = new Set<number>();
   const usedStudentIds = new Set<string>();
 
-  // 1. Explicit manual track pinning (1-to-1)
+  // Mục 4.1: Áp dụng ghim thủ công theo từng Track (1-1)
   for (let i = 0; i < faces.length; i++) {
     const overrideId = manualOverridesByTrack[faceTrackIds[i]];
     if (!overrideId || usedStudentIds.has(overrideId)) continue;
@@ -593,7 +629,7 @@ export function assignFacesOneToOne(params: {
   }
 
   if (allowAutoId) {
-    // 2. Global optimal bipartite matching without replacement (track inertia bonus prevents flicker)
+    // Mục 4.2: Ghép cặp hai phía tối ưu toàn cục không lặp (có điểm quán tính khóa track để chống nhấp nháy)
     const remainingFaces: number[] = [];
     const faceOptions = new Map<
       number,
@@ -618,7 +654,7 @@ export function assignFacesOneToOne(params: {
           : 0;
         const maxAcceptable = isLockedSame ? 0.195 : 0.158;
         if (rawDist <= maxAcceptable) {
-          // Higher utility = closer biometric match + track lock bonus
+          // Giá trị utility cao hơn đồng nghĩa khớp sinh trắc học sát hơn + thưởng quán tính khóa track
           const utility = Math.max(0.001, 0.35 - (rawDist - inertiaBonus));
           opts.push({ student: s, rawDist, utility });
         }
@@ -632,7 +668,7 @@ export function assignFacesOneToOne(params: {
     }
 
     if (remainingFaces.length > 0 && remainingFaces.length <= 10) {
-      // Exact branch-and-bound optimal bipartite matching for 1–10 concurrent faces
+      // Tìm kiếm nhánh-cận chính xác cho cảnh 1–10 khuôn mặt đồng thời
       let bestTotalUtility = -1;
       let bestCount = 0;
       let bestChoice = new Map<number, { student: StudentProfile; rawDist: number }>();
@@ -668,7 +704,7 @@ export function assignFacesOneToOne(params: {
           curChoice.delete(faceIdx);
           curUsed.delete(opt.student.id);
         }
-        // Also allow leaving this face unassigned if that enables better global pairing
+        // Cho phép bỏ qua khuôn mặt này chưa gán nếu phương án đó giúp tổng ghép đôi toàn cục tốt hơn
         dfs(pos + 1, count, totalUtil);
       };
 
@@ -703,7 +739,7 @@ export function assignFacesOneToOne(params: {
       }
     }
 
-    // 3. Strong temporal track lock continuity during brief head turns / blink / partial occlusion
+    // Mục 4.3: Duy trì khóa danh tính theo thời gian khi học sinh quay đầu nhẹ / chớp mắt / bị che khuất thoáng qua
     for (let i = 0; i < faces.length; i++) {
       if (assignedFaces.has(i)) continue;
       const prevTrack = trackById.get(faceTrackIds[i]);
@@ -732,7 +768,7 @@ export function assignFacesOneToOne(params: {
 }
 
 /**
- * Checks if a face signature matches ANY existing StudentProfile (used to block duplicate registration).
+ * Kiểm tra mẫu chữ ký khuôn mặt có trùng với bất kỳ StudentProfile nào đã lưu (chặn đăng ký trùng người).
  */
 export function findAnyMatchingStudent(
   sig: number[],
@@ -751,7 +787,7 @@ export function findAnyMatchingStudent(
 }
 
 /**
- * Checks whether a confirmed match adds meaningful angular/lighting diversity to enrich a profile (max 14).
+ * Kiểm tra mẫu khớp mới có mang lại sự đa dạng góc nghiêng/ánh sáng hữu ích để bồi đắp hồ sơ không (tối đa 14 mẫu).
  */
 export function shouldEnrichStudentSignature(sig: number[], student: StudentProfile): boolean {
   if (!student.consent.granted) return false;
@@ -760,6 +796,10 @@ export function shouldEnrichStudentSignature(sig: number[], student: StudentProf
   const minD = Math.min(...student.faceSignatures.map((s) => computeSignatureDistance(sig, s)));
   return minD >= 0.032 && minD <= 0.135;
 }
+
+// ============================================================================
+// PHẦN 5: ĐÁNH GIÁ GIỮ TRẠNG THÁI NGÁP / NHẮM MẮT / CÚI ĐẦU / QUAY MẶT & SEI
+// ============================================================================
 
 export interface YawnTrackerState {
   openedAtMs: number | null;
@@ -776,10 +816,10 @@ export interface YawnEvaluationResult {
   jawOpenScore: number;
 }
 
-export const YAWN_HOLD_TARGET_MS = 7000; // 7 seconds continuous wide mouth open = yawn
+export const YAWN_HOLD_TARGET_MS = 7000; // Ngáp liên tục 7 giây = 1 lần ngáp gây mất tập trung
 
 /**
- * High-sensitivity yawn detector (~7s continuous wide mouth open = 1 discrete yawn distraction).
+ * Bộ phát hiện ngáp giữ trạng thái liên tục (~7s mở miệng rộng = ghi nhận 1 lần ngáp).
  */
 export function evaluateYawnHold(params: {
   tracker: YawnTrackerState;
@@ -858,8 +898,9 @@ export interface EyeClosedTrackerState {
   cooldownUntilMs: number;
 }
 
-export const EYE_CLOSED_HOLD_TARGET_MS = 120000; // 2 minutes continuous eye closure = sleeping status
+export const EYE_CLOSED_HOLD_TARGET_MS = 120000; // Nhắm mắt liên tục 2 phút = ngủ gật
 
+/** Theo dõi thời gian nhắm mắt liên tục để phát hiện ngủ gật */
 export function evaluateEyeClosure(params: {
   tracker: EyeClosedTrackerState;
   ear: number;
@@ -972,7 +1013,7 @@ export function evaluateHeadDown(params: {
   };
 }
 
-export const LOOK_AWAY_HOLD_TARGET_MS = 45000; // 45 seconds continuous head turn = look away distraction
+export const LOOK_AWAY_HOLD_TARGET_MS = 45000; // Quay mặt liên tục 45 giây = mất tập trung
 export interface LookAwayTrackerState {
   turnedSinceMs: number | null;
   lastTurnedAtMs: number;
@@ -980,6 +1021,7 @@ export interface LookAwayTrackerState {
   cooldownUntilMs: number;
 }
 
+/** Theo dõi thời gian quay mặt đi hướng khác vượt ngưỡng */
 export function evaluateLookAway(params: {
   tracker: LookAwayTrackerState;
   isTurned: boolean;
@@ -1022,7 +1064,7 @@ export function evaluateLookAway(params: {
   return { lookAwayTriggered, lookAwayHoldMs, isTurnedNow: isTurned };
 }
 
-export const BLINK_CHECK_WINDOW_MS = 3000; // 3 seconds observation window for blink frequency / PERCLOS irregularity
+export const BLINK_CHECK_WINDOW_MS = 3000; // Cửa sổ quan sát 3 giây kiểm tra bất thường tần suất chớp mắt / PERCLOS
 export interface BlinkIrregularityTrackerState {
   unusualSinceMs: number | null;
   lastUnusualAtMs: number;
@@ -1072,6 +1114,7 @@ export function evaluateBlinkIrregularity(params: {
   return { irregularityTriggered, irregularHoldMs };
 }
 
+/** Tổng hợp các chỉ số sinh trắc học, cảnh báo hành vi và tính điểm tập trung SEI cho từng khuôn mặt */
 export function scoreFaceMetrics(params: {
   faceIndex: number;
   trackId: string;
@@ -1247,6 +1290,11 @@ export function scoreFaceMetrics(params: {
   };
 }
 
+// ============================================================================
+// PHẦN 6: VẼ LỚP PHỦ CANVAS (VẬT THỂ, KHUNG MẶT, LƯỚI ĐIỂM) & MÔ PHỎNG
+// ============================================================================
+
+/** Vẽ khung vật thể, nhãn phân loại ngữ cảnh, lưới điểm mốc khuôn mặt và bảng chỉ số trực tiếp lên Canvas */
 export function drawFaceOverlay(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -1266,7 +1314,7 @@ export function drawFaceOverlay(
 ): void {
   ctx.clearRect(0, 0, width, height);
 
-  // 1. Draw YOLO / Hybrid detected objects layer (study = emerald, decor/household/unused = slate-cyan, uncertain = indigo, distractor = amber/rose)
+  // Mục 6.1: Vẽ lớp vật thể phát hiện được (học tập = xanh ngọc, trang trí/gia dụng = xanh lơ, chưa đủ chứng cứ = chàm, gây nhiễu = hổ phách/đỏ)
   if (opts.showObjects && detectedObjects.length > 0) {
     detectedObjects.forEach((obj) => {
       const bx = obj.bbox.x * width;
@@ -1366,7 +1414,7 @@ export function drawFaceOverlay(
     });
   }
 
-  // Show active safe study items vs decor/household vs active distractor object name(s) directly on screen
+  // Mục 6.2: Hiển thị thanh tóm tắt nhanh vật dụng học tập / đồ nền an toàn / vật mất tập trung ở góc trên phải
   const activeStudyTools = detectedObjects.filter(
     (o) =>
       !o.isDistractor &&
@@ -1440,7 +1488,7 @@ export function drawFaceOverlay(
     ctx.restore();
   }
 
-  // 2. Draw Face Landmarks + strict 1-to-1 non-overlapping identity badges (optimized for 4–8 faces)
+  // Mục 6.3: Vẽ lưới 468 điểm mốc khuôn mặt + nhãn danh tính không chồng lấn (tối ưu cho 4–8 khuôn mặt)
   const placedLabelRects: { x: number; y: number; w: number; h: number }[] = [];
   const meshStep = faces.length >= 4 ? 3 : 2;
 
@@ -1579,7 +1627,8 @@ export function drawFaceOverlay(
         (m.lookAwayHoldMs || 0) >= 800 && (m.lookAwayHoldMs || 0) < LOOK_AWAY_HOLD_TARGET_MS
           ? ` · Quay mặt ${Math.round((m.lookAwayHoldMs || 0) / 1000)}s/45s`
           : '';
-      const label = `${m.studentName} · SEI ${m.sei} (${m.distractionStreak}/5)${yawnTag}${headDownTag}${lookAwayTag}`;
+      const ticTag = m.ticStatus?.alertActive ? ' · CÓ DẤU HIỆU TIC' : '';
+      const label = `${m.studentName} · SEI ${m.sei} (${m.distractionStreak}/5)${yawnTag}${headDownTag}${lookAwayTag}${ticTag}`;
       ctx.font = faces.length >= 5 ? '600 11px "DM Sans", sans-serif' : '600 12px "DM Sans", sans-serif';
       const tw = ctx.measureText(label).width;
       const boxW = tw + 14;
@@ -1588,7 +1637,7 @@ export function drawFaceOverlay(
         ? Math.max(6, Math.min(width - boxW - 6, width - (bx + bw)))
         : Math.max(6, Math.min(width - boxW - 6, bx));
 
-      // Multi-face non-overlapping label slot solver (above -> below chin -> staggered offsets)
+      // Bộ tìm vị trí nhãn không đè lên nhau cho nhiều khuôn mặt (trên trán -> dưới cằm -> lệch tầng)
       const candidateYs = [
         Math.max(6, by - 26),
         Math.min(height - boxH - 42, by + bh + 6),
@@ -1612,11 +1661,15 @@ export function drawFaceOverlay(
       }
       placedLabelRects.push({ x: labelX, y: chosenY, w: boxW, h: boxH });
 
-      ctx.fillStyle = isMeasured ? 'rgba(15, 23, 42, 0.90)' : 'rgba(15, 23, 42, 0.80)';
+      ctx.fillStyle = m.ticStatus?.alertActive
+        ? 'rgba(113, 63, 18, 0.92)'
+        : isMeasured
+          ? 'rgba(15, 23, 42, 0.90)'
+          : 'rgba(15, 23, 42, 0.80)';
       ctx.beginPath();
       ctx.roundRect(labelX, chosenY, boxW, boxH, 6);
       ctx.fill();
-      ctx.fillStyle = m.alertCode ? '#fbbf24' : '#34d399';
+      ctx.fillStyle = m.ticStatus?.alertActive ? '#fde047' : m.alertCode ? '#fbbf24' : '#34d399';
       ctx.fillText(label, labelX + 7, chosenY + 15);
       ctx.restore();
     }
@@ -1653,6 +1706,7 @@ export function drawFaceOverlay(
   }
 }
 
+/** Sinh dữ liệu lưới khuôn mặt giả lập theo thời gian thực dùng cho chế độ Demo */
 export function generateSimulatedFace(
   tSec: number,
   faceIndex: number,
@@ -1673,7 +1727,7 @@ export function generateSimulatedFace(
   const cx = slot.cx;
   const cy = slot.cy;
   const sc = slot.scale;
-  // Distinct facial bone proportions per simulated face so each has a unique embedding
+  // Tạo tỷ lệ xương mặt khác nhau cho mỗi khuôn mặt giả lập để mỗi người có đặc trưng riêng biệt
   const rx = (0.105 + (faceIndex % 4) * 0.012) * sc;
   const ry = (0.165 + (faceIndex % 2 === 0 ? 0.018 : -0.012)) * sc;
   const eyeSpread = (0.040 + (faceIndex % 4) * 0.006) * sc;
@@ -1681,7 +1735,7 @@ export function generateSimulatedFace(
   const swayX = Math.sin(tSec * 0.9 + faceIndex * 2) * 0.012;
   const swayY = Math.cos(tSec * 0.7 + faceIndex) * 0.008;
   const blink = Math.sin(tSec * 2.2 + faceIndex * 1.3) > 0.92;
-  // Simulate an occasional ~1.1s yawn cycle to test the 0.6s yawn threshold
+  // Giả lập chu kỳ ngáp ngắn định kỳ để kiểm tra bộ đếm ngáp
   const yawnPhase = (tSec + faceIndex * 4.3) % 14;
   const yawn = yawnPhase >= 5.0 && yawnPhase <= 6.1;
 

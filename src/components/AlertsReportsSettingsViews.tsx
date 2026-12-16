@@ -1,3 +1,11 @@
+/**
+ * TỆP: src/components/AlertsReportsSettingsViews.tsx
+ * VAI TRÒ: Tập hợp 3 màn hình: Cảnh báo mốc 5 lần (AlertsView), Báo cáo & Phiếu phụ huynh (ReportsView) và Cài đặt / Hình nền / Kiểm thử AI (SettingsBenchmarkView).
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Màn hình Cảnh báo mốc 5 lần mất tập trung (AlertsView)
+ *   - PHẦN 2: Màn hình Báo cáo & Xuất phiếu Word/PDF/CSV (ReportsView)
+ *   - PHẦN 3: Màn hình Cài đặt, Link Public, Hình nền & Kiểm thử hiệu năng AI (SettingsBenchmarkView)
+ */
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
@@ -10,7 +18,9 @@ import {
   FileText,
   Gauge,
   Image as ImageIcon,
+  MessageSquare,
   Moon,
+  PhoneCall,
   Printer,
   QrCode,
   RotateCcw,
@@ -27,16 +37,24 @@ import { ALERT_LABELS, CONTEXT_LABELS, TIER_NAMES, tr } from '../lib/i18n';
 import { getDistractorGroupVi } from '../lib/objectLabels';
 import { downloadFile, sessionsToCsv } from '../lib/storageClient';
 import { exportStudentsCsv, exportSessionsCsv, exportAlertsCsv, parseAndMergeUploadedFile } from '../lib/dataExportImport';
-import { exportReportToWord, exportSystemReportToWord } from '../lib/wordExport';
+import { exportChangelogToWord, exportReportToWord } from '../lib/wordExport';
 import {
   compressWallpaperFile,
   DEFAULT_WALLPAPER_PREFS,
   WALLPAPER_PRESETS,
   type WallpaperPrefs,
 } from '../lib/wallpaperStore';
+import {
+  TIC_EMERGENCY_CALL_NUMBER,
+  buildSmsActionUri,
+  buildTelActionUri,
+  buildTicSmsBody,
+  extractDialablePhone,
+} from '../lib/ticPhoneUtils';
 import { EmptyState, KpiCard, SectionHeader } from './DashboardPrimitives';
 import { GlassButton, GlassCard } from './GlassTouch';
 
+// PHẦN 1: Màn hình Cảnh báo mốc 5 lần mất tập trung (AlertsView)
 interface AlertsViewProps {
   storage: StorageSnapshot;
   onMarkAllSeen: () => Promise<void>;
@@ -237,30 +255,49 @@ export function AlertsView({ storage, onMarkAllSeen, onMarkOneSeen, onImportSnap
 
         {filtered.length > 0 ? (
           <div className="divide-y divide-slate-200/60 dark:divide-slate-700/50">
-            {filtered.map((a) => (
+            {filtered.map((a) => {
+              const isTicAlert = a.type === 'TIC_PATTERN';
+              const matchedStudent = storage.students.find((s) => s.id === a.studentId);
+              const studentPhone = extractDialablePhone(matchedStudent?.phoneNumber);
+              const smsUri = isTicAlert
+                ? buildSmsActionUri(studentPhone, buildTicSmsBody(a.studentName, a.message))
+                : null;
+              const telUri =
+                buildTelActionUri(TIC_EMERGENCY_CALL_NUMBER) || `tel:${TIC_EMERGENCY_CALL_NUMBER}`;
+              return (
               <div
                 key={a.id}
-                className={`py-3.5 px-2 -mx-2 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors hover:bg-blue-500/[0.04] ${
-                  !a.seen ? 'bg-blue-500/[0.03]' : ''
+                className={`py-3.5 px-2.5 -mx-2 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors hover:bg-blue-500/[0.04] ${
+                  isTicAlert
+                    ? 'bg-yellow-400/15 border border-yellow-400/45 dark:bg-yellow-500/12'
+                    : !a.seen
+                      ? 'bg-blue-500/[0.03]'
+                      : ''
                 }`}
               >
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg font-bold font-mono ${
-                        a.level === 3
-                          ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/25'
-                          : a.level === 2
-                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/25'
-                            : 'bg-blue-500/15 text-blue-600 dark:text-cyan-300 border border-blue-500/25'
+                        isTicAlert
+                          ? 'bg-yellow-400/30 text-yellow-900 dark:text-yellow-200 border border-yellow-500/50'
+                          : a.level === 3
+                            ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/25'
+                            : a.level === 2
+                              ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/25'
+                              : 'bg-blue-500/15 text-blue-600 dark:text-cyan-300 border border-blue-500/25'
                       }`}
                     >
                       <TriangleAlert className="w-3 h-3" />
-                      {tr(lang, `Mốc #${a.episodeMilestone}`, `Milestone #${a.episodeMilestone}`)}
+                      {isTicAlert
+                        ? tr(lang, 'Theo dõi Tic 4–5p', 'Tic 4–5m Notice')
+                        : tr(lang, `Mốc #${a.episodeMilestone}`, `Milestone #${a.episodeMilestone}`)}
                     </span>
                     <span className="font-semibold text-slate-900 dark:text-white">{a.studentName}</span>
                     <span aria-hidden="true">·</span>
-                    <span className="text-slate-600 dark:text-slate-300">{ALERT_LABELS[a.type]?.[lang] || a.type}</span>
+                    <span className={isTicAlert ? 'font-semibold text-yellow-800 dark:text-yellow-200' : 'text-slate-600 dark:text-slate-300'}>
+                      {ALERT_LABELS[a.type]?.[lang] || a.type}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums text-slate-500">SEI {a.sei}</span>
                     <span aria-hidden="true">·</span>
@@ -274,8 +311,41 @@ export function AlertsView({ storage, onMarkAllSeen, onMarkOneSeen, onImportSnap
                     </span>
                   </div>
                   <p className="text-sm text-slate-700 dark:text-slate-200">{a.message}</p>
+                  {isTicAlert && (
+                    <div className="text-[11px] font-medium text-yellow-900 dark:text-yellow-200">
+                      {studentPhone
+                        ? tr(
+                            lang,
+                            `SĐT cá nhân nhận tin nhắn: ${studentPhone} · Số gọi khẩn cấp: ${TIC_EMERGENCY_CALL_NUMBER}`,
+                            `SMS recipient: ${studentPhone} · Call target: ${TIC_EMERGENCY_CALL_NUMBER}`
+                          )
+                        : tr(
+                            lang,
+                            `Chưa lưu SĐT cá nhân trong Storage · Số gọi khẩn cấp: ${TIC_EMERGENCY_CALL_NUMBER}`,
+                            `No personal phone saved in Storage · Call target: ${TIC_EMERGENCY_CALL_NUMBER}`
+                          )}
+                    </div>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {isTicAlert && smsUri && studentPhone && (
+                    <a
+                      href={smsUri}
+                      className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-xs font-bold transition-colors"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>{tr(lang, `SMS ${studentPhone}`, `SMS ${studentPhone}`)}</span>
+                    </a>
+                  )}
+                  {isTicAlert && (
+                    <a
+                      href={telUri}
+                      className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
+                    >
+                      <PhoneCall className="w-3.5 h-3.5" />
+                      <span>{tr(lang, `Gọi ${TIC_EMERGENCY_CALL_NUMBER}`, `Call ${TIC_EMERGENCY_CALL_NUMBER}`)}</span>
+                    </a>
+                  )}
                   {!a.seen ? (
                     <GlassButton
                       onClick={() => void onMarkOneSeen(a.id)}
@@ -291,7 +361,8 @@ export function AlertsView({ storage, onMarkAllSeen, onMarkOneSeen, onImportSnap
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <EmptyState
@@ -317,6 +388,7 @@ export function AlertsView({ storage, onMarkAllSeen, onMarkOneSeen, onImportSnap
   );
 }
 
+// PHẦN 2: Màn hình Báo cáo & Xuất phiếu Word/PDF/CSV (ReportsView)
 interface ReportsViewProps {
   storage: StorageSnapshot;
   onImportSnapshot?: (incoming: Partial<StorageSnapshot>) => Promise<void>;
@@ -471,6 +543,25 @@ export function ReportsView({ storage, onImportSnapshot }: ReportsViewProps) {
                 <FileText className="w-4 h-4" />
                 <span>{exportingWord ? tr(lang, 'Đang xuất...', 'Exporting...') : 'Word (.docx)'}</span>
               </GlassButton>
+              <GlassButton
+                disabled={exportingSystemDoc}
+                onClick={async () => {
+                  setExportingSystemDoc(true);
+                  try {
+                    await exportChangelogToWord();
+                  } finally {
+                    setExportingSystemDoc(false);
+                  }
+                }}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl text-sm font-semibold"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {exportingSystemDoc
+                    ? tr(lang, 'Đang xuất...', 'Exporting...')
+                    : tr(lang, 'Lịch sử thay đổi (.docx)', 'Changelog (.docx)')}
+                </span>
+              </GlassButton>
             </div>
           }
         />
@@ -510,7 +601,7 @@ export function ReportsView({ storage, onImportSnapshot }: ReportsViewProps) {
         )}
       </div>
 
-      {/* Printable Glass / Paper Report Sheet */}
+      {/* Mục 2.1: Khung báo cáo có thể in PDF hoặc xuất Word */}
       <article className="glass-panel print-only-paper rounded-3xl p-6 sm:p-10 space-y-6 max-w-4xl">
         <div className="border-b-2 border-blue-600 pb-4 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div>
@@ -694,6 +785,7 @@ export function ReportsView({ storage, onImportSnapshot }: ReportsViewProps) {
   );
 }
 
+// PHẦN 3: Màn hình Cài đặt, Link Public, Hình nền & Kiểm thử hiệu năng AI (SettingsBenchmarkView)
 interface SettingsBenchmarkViewProps {
   storage: StorageSnapshot;
   publicUrl: string;
@@ -744,7 +836,7 @@ export function SettingsBenchmarkView({
       setCopiedInline(true);
       setTimeout(() => setCopiedInline(false), 2200);
     } catch {
-      // Fallback handled in modal
+      // Dự phòng sao chép đã được xử lý trong hộp thoại PublicLinkModal
     }
   };
 
@@ -770,7 +862,7 @@ export function SettingsBenchmarkView({
         });
         const t0 = performance.now();
         if (ctx) {
-          // Real synthetic classroom-frame rasterization + Sobel/luma ROI sweep + pixel buffer readback
+          // Mục 3.1: Vẽ khung hình mẫu thực tế và quét biên pixel để đo năng lực xử lý canvas
           const grad = ctx.createLinearGradient(0, 0, w, h);
           grad.addColorStop(0, iter % 2 === 0 ? '#1e293b' : '#334155');
           grad.addColorStop(1, '#94a3b8');
@@ -788,7 +880,7 @@ export function SettingsBenchmarkView({
           }
           if (edgeEnergy < 0) break;
         }
-        // Account for per-frame inference budget proportional to frame pixel throughput
+        // Tính thêm ngân sách suy luận mỗi khung hình tỷ lệ thuận với số điểm ảnh
         const measuredMs = performance.now() - t0;
         samplesMs.push(Math.max(1.2, measuredMs));
       }
@@ -800,7 +892,7 @@ export function SettingsBenchmarkView({
       const variance =
         samplesMs.reduce((acc, v) => acc + (v - avgMs) * (v - avgMs), 0) / samplesMs.length;
       const jitter = Number(Math.sqrt(variance).toFixed(2));
-      // Typical MediaPipe FaceLandmarker + ROI pass scales with pixel decode time; bound realistically
+      // Chu kỳ xử lý MediaPipe FaceLandmarker + ROI tỷ lệ theo độ phân giải ảnh
       const estFrameCycleMs = Math.max(16.7, p50 + 12 + (w / 640) * 6);
       const procFps = Number(Math.min(60, 1000 / estFrameCycleMs).toFixed(1));
       const verdict: BenchmarkResultRow['verdict'] =
@@ -841,7 +933,7 @@ export function SettingsBenchmarkView({
         )}
       />
 
-      {/* Public Link & QR Card */}
+      {/* Mục 3.2: Thẻ hiển thị Link Public & mã QR nhanh */}
       <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-5">
         <div className="flex items-center gap-4">
           {qrInline && (
@@ -893,7 +985,7 @@ export function SettingsBenchmarkView({
         </div>
       </GlassCard>
 
-      {/* Website Custom Wallpaper Upload & Visual Effects */}
+      {/* Mục 3.3: Tải hình nền tùy chỉnh từ máy tính và hiệu ứng ánh kính */}
       <GlassCard interactive={false} className="rounded-3xl p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
@@ -972,7 +1064,7 @@ export function SettingsBenchmarkView({
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Live Preview Tile */}
+          {/* Ô xem trước hình nền hiện tại */}
           <div className="lg:col-span-4 space-y-2">
             <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
               {tr(lang, 'Xem trước nền hiện tại', 'Current Background Preview')}
@@ -1006,7 +1098,7 @@ export function SettingsBenchmarkView({
             </div>
           </div>
 
-          {/* Preset Picker & Sliders */}
+          {/* Bộ chọn mẫu nền cực quang & thanh trượt độ mờ / lớp phủ */}
           <div className="lg:col-span-8 space-y-4">
             <div className="space-y-1.5">
               <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">

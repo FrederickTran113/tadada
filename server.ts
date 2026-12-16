@@ -1,3 +1,13 @@
+// ============================================================================
+// MÁY CHỦ BACKEND EXPRESS + VITE (SERVER ENTRY)
+// Gồm các phần:
+//   PHẦN 1: Khởi tạo cấu hình Firebase Project & Hàm xác thực Bearer Token
+//   PHẦN 2: Các endpoint công khai (/api/health, /api/public-info, /api/check-public-link)
+//   PHẦN 3: API AI phân tích ngữ cảnh vật thể (/api/bot/evaluate-object-context)
+//   PHẦN 4: API AI trò chuyện từ dữ liệu Storage (/api/bot/chat)
+//   PHẦN 5: Tải tệp Word lịch sử dự án & Phục vụ giao diện Vite / Production SPA
+// ============================================================================
+
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -10,6 +20,16 @@ import {
   verifyFirebaseBearerToken,
 } from './server/security.ts';
 import type { VerifiedFirebaseUser } from './server/security.ts';
+import {
+  TIC_EMERGENCY_CALL_E164,
+  TIC_EMERGENCY_CALL_NUMBER,
+  buildSmsActionUri,
+  buildTelActionUri,
+  buildTicSmsBody,
+  escapeXmlText,
+  extractDialablePhone,
+  normalizePhoneToE164,
+} from './src/lib/ticPhoneUtils.ts';
 
 dotenv.config();
 
@@ -17,6 +37,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 
+// ----------------------------------------------------------------------------
+// PHẦN 1: KHỞI TẠO CẤU HÌNH FIREBASE PROJECT & HÀM XÁC THỰC BEARER TOKEN
+// ----------------------------------------------------------------------------
+
+// Mục 1.1: Đọc projectId từ tệp cấu hình Firebase để kiểm tra chữ ký JWT
+/** Đọc projectId Firebase từ tệp firebase-applet-config.json */
 function readFirebaseProjectId(): string {
   try {
     const raw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
@@ -29,6 +55,8 @@ function readFirebaseProjectId(): string {
 
 const FIREBASE_PROJECT_ID = readFirebaseProjectId();
 
+// Mục 1.2: Middleware kiểm tra đăng nhập Google hợp lệ qua Firebase ID Token
+/** Xác thực Authorization Bearer token của người dùng; trả HTTP 401 nếu thiếu hoặc không hợp lệ */
 async function requireFirebaseAuth(
   req: express.Request,
   res: express.Response
@@ -51,9 +79,11 @@ async function requireFirebaseAuth(
   }
 }
 
+/** Khởi tạo máy chủ Express, gắn các lớp bảo mật, API và Vite/SPA */
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
+  // Giới hạn kích thước payload JSON và thêm header bảo mật HTTP cơ bản
   app.use(express.json({ limit: '4mb' }));
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -61,14 +91,22 @@ async function startServer() {
     next();
   });
 
+  // Bộ giới hạn tần suất request riêng cho từng nhóm endpoint
   const publicProbeLimiter = createRateLimiter(30, 60_000);
   const objectEvalLimiter = createRateLimiter(36, 60_000);
   const botChatLimiter = createRateLimiter(24, 60_000);
+  const ticNotifyLimiter = createRateLimiter(12, 60_000);
 
+  // --------------------------------------------------------------------------
+  // PHẦN 2: CÁC ENDPOINT CÔNG KHAI (HEALTHCHECK, PUBLIC LINK, KIỂM TRA LINK)
+  // --------------------------------------------------------------------------
+
+  // Mục 2.1: Kiểm tra trạng thái sống của máy chủ
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, time: new Date().toISOString() });
   });
 
+  // Mục 2.2: Trả về đường dẫn Public (ais-pre-...) để tạo mã QR chia sẻ đa thiết bị
   app.get('/api/public-info', (req, res) => {
     const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
     const proto = forwardedProto || req.protocol || 'https';
@@ -107,6 +145,7 @@ async function startServer() {
     });
   });
 
+  // Mục 2.3: Kiểm tra kết nối HTTP tới Public Link (đã lọc chống SSRF và rate limit)
   app.get('/api/check-public-link', async (req, res) => {
     const clientIp = req.ip || 'unknown';
     const rl = publicProbeLimiter.consume(clientIp);
@@ -156,6 +195,9 @@ async function startServer() {
     }
   });
 
+  // --------------------------------------------------------------------------
+  // PHẦN 3: API AI PHÂN TÍCH NGỮ CẢNH VẬT THỂ (/api/bot/evaluate-object-context)
+  // --------------------------------------------------------------------------
   app.post('/api/bot/evaluate-object-context', async (req, res) => {
     const authUser = await requireFirebaseAuth(req, res);
     if (!authUser) return;
@@ -331,7 +373,7 @@ async function startServer() {
           ? parsed.classificationStatus
           : undefined;
 
-      // Enforce rule: UNKNOWN_ELECTRONIC_DEVICE or INSUFFICIENT_EVIDENCE must NEVER trigger distraction penalty
+      // Áp dụng quy tắc an toàn: thiết bị chưa rõ hoặc thiếu chứng cứ tuyệt đối không tính mất tập trung
       const safeUnknownOverride =
         validFineGrained === 'UNKNOWN_ELECTRONIC_DEVICE' || validStatus === 'INSUFFICIENT_EVIDENCE';
 
@@ -400,6 +442,9 @@ async function startServer() {
     }
   });
 
+  // --------------------------------------------------------------------------
+  // PHẦN 4: API AI TRÒ CHUYỆN TỪ DỮ LIỆU STORAGE (/api/bot/chat)
+  // --------------------------------------------------------------------------
   app.post('/api/bot/chat', async (req, res) => {
     const authUser = await requireFirebaseAuth(req, res);
     if (!authUser) return;
@@ -509,6 +554,169 @@ async function startServer() {
     }
   });
 
+  // --------------------------------------------------------------------------
+  // PHẦN 4B: API GỬI TIN NHẮN SMS CÁ NHÂN & GỌI TỚI 0913850939 KHI CÓ DẤU HIỆU TIC
+  // --------------------------------------------------------------------------
+  app.post('/api/alerts/tic-notify', async (req, res) => {
+    const authUser = await requireFirebaseAuth(req, res);
+    if (!authUser) return;
+
+    const rl = ticNotifyLimiter.consume(authUser.uid);
+    if (!rl.allowed) {
+      res.status(429).json({
+        ok: false,
+        error: 'Giới hạn tần suất gửi tin nhắn/cuộc gọi cảnh báo Tic tạm thời.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const studentName = String(body.studentName || 'Học sinh').replace(/\s+/g, ' ').trim().slice(0, 64);
+    const messageVi = String(body.messageVi || 'Có dấu hiệu bệnh tic (quan sát 4–5 phút).')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 300);
+    const rawStudentPhone = typeof body.studentPhone === 'string' ? body.studentPhone : '';
+    const studentPhoneDisplay = extractDialablePhone(rawStudentPhone);
+    const studentPhoneE164 = normalizePhoneToE164(rawStudentPhone);
+
+    const smsBody = buildTicSmsBody(studentName, messageVi);
+    const smsUri = buildSmsActionUri(studentPhoneDisplay, smsBody);
+    const telUri = buildTelActionUri(TIC_EMERGENCY_CALL_NUMBER) || `tel:${TIC_EMERGENCY_CALL_NUMBER}`;
+
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+    const fromNumber = normalizePhoneToE164(process.env.TWILIO_FROM_NUMBER || '');
+    const sidFormatOk = /^[A-Za-z0-9]{16,40}$/.test(accountSid);
+    const gatewayConfigured = Boolean(sidFormatOk && authToken && fromNumber);
+
+    if (!gatewayConfigured) {
+      res.json({
+        ok: true,
+        gatewayConfigured: false,
+        smsStatus: studentPhoneDisplay ? 'ready_device_sms' : 'missing_student_phone',
+        callStatus: 'ready_device_call',
+        studentName,
+        studentPhoneDisplay,
+        callTargetDisplay: TIC_EMERGENCY_CALL_NUMBER,
+        smsUri,
+        telUri,
+        statusSummaryVi: studentPhoneDisplay
+          ? `Đã tạo lệnh gửi SMS tới ${studentPhoneDisplay} và gọi ${TIC_EMERGENCY_CALL_NUMBER} (cấu hình TWILIO_* trên máy chủ để tự động gửi ngầm).`
+          : `Chưa có SĐT cá nhân trong Storage; sẵn sàng gọi ${TIC_EMERGENCY_CALL_NUMBER} trực tiếp.`,
+        statusSummaryEn: studentPhoneDisplay
+          ? `SMS to ${studentPhoneDisplay} and call to ${TIC_EMERGENCY_CALL_NUMBER} ready (configure TWILIO_* secrets for background carrier dispatch).`
+          : `No saved personal phone in Storage; call to ${TIC_EMERGENCY_CALL_NUMBER} ready.`,
+      });
+      return;
+    }
+
+    const authBasic = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
+    const twilioBase = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}`;
+    const postTwilioForm = async (endpoint: 'Messages.json' | 'Calls.json', formParams: Record<string, string>) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch(`${twilioBase}/${endpoint}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${authBasic}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams(formParams).toString(),
+          signal: controller.signal,
+        });
+        return resp.ok;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    let smsStatus: 'sent' | 'missing_student_phone' | 'failed' = studentPhoneE164 ? 'failed' : 'missing_student_phone';
+    let callStatus: 'initiated' | 'failed' = 'failed';
+    const errors: string[] = [];
+
+    if (studentPhoneE164 && fromNumber) {
+      try {
+        const okSms = await postTwilioForm('Messages.json', {
+          To: studentPhoneE164,
+          From: fromNumber,
+          Body: smsBody,
+        });
+        smsStatus = okSms ? 'sent' : 'failed';
+        if (!okSms) errors.push('SMS rejected by carrier gateway');
+      } catch (err) {
+        smsStatus = 'failed';
+        errors.push(err instanceof Error ? err.message : 'SMS dispatch error');
+      }
+    }
+
+    if (fromNumber) {
+      try {
+        const twiml = `<Response><Say language="vi-VN">Cảnh báo theo dõi từ hệ thống FocusChange AI. ${escapeXmlText(
+          studentName
+        )} vừa có dấu hiệu bệnh tic trong khoảng 4 đến 5 phút. Hệ thống đã gửi tin nhắn cảnh báo, vui lòng kiểm tra và hỗ trợ.</Say></Response>`;
+        const okCall = await postTwilioForm('Calls.json', {
+          To: TIC_EMERGENCY_CALL_E164,
+          From: fromNumber,
+          Twiml: twiml,
+        });
+        callStatus = okCall ? 'initiated' : 'failed';
+        if (!okCall) errors.push('Call rejected by carrier gateway');
+      } catch (err) {
+        callStatus = 'failed';
+        errors.push(err instanceof Error ? err.message : 'Call dispatch error');
+      }
+    }
+
+    const smsLabelVi =
+      smsStatus === 'sent'
+        ? `Đã gửi SMS tới ${studentPhoneDisplay}`
+        : smsStatus === 'missing_student_phone'
+          ? 'Chưa có SĐT cá nhân trong Storage'
+          : `Gửi SMS tự động lỗi (${studentPhoneDisplay})`;
+    const callLabelVi =
+      callStatus === 'initiated'
+        ? `Đã gọi về số ${TIC_EMERGENCY_CALL_NUMBER}`
+        : `Gọi tự động ${TIC_EMERGENCY_CALL_NUMBER} chưa thành công`;
+
+    res.json({
+      ok: true,
+      gatewayConfigured: true,
+      smsStatus,
+      callStatus,
+      studentName,
+      studentPhoneDisplay,
+      callTargetDisplay: TIC_EMERGENCY_CALL_NUMBER,
+      smsUri,
+      telUri,
+      statusSummaryVi: `${smsLabelVi} · ${callLabelVi}.`,
+      statusSummaryEn: `SMS: ${smsStatus} · Call ${TIC_EMERGENCY_CALL_NUMBER}: ${callStatus}.`,
+      errorDetail: errors.length ? errors.join('; ') : undefined,
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // PHẦN 5: TẢI TỆP WORD LỊCH SỬ DỰ ÁN & PHỤC VỤ GIAO DIỆN VITE / SPA
+  // --------------------------------------------------------------------------
+
+  // Mục 5.1: Đường dẫn tải trực tiếp file Word lịch sử thay đổi dự án về thư mục Downloads
+  app.get(['/LICH_SU_THAY_DOI_DU_AN.docx', '/api/download-changelog'], (_req, res) => {
+    const publicPath = path.resolve(__dirname, 'public', 'LICH_SU_THAY_DOI_DU_AN.docx');
+    const rootPath = path.resolve(__dirname, 'LICH_SU_THAY_DOI_DU_AN.docx');
+    const targetPath = fs.existsSync(publicPath) ? publicPath : rootPath;
+    if (!fs.existsSync(targetPath)) {
+      res.status(404).send('Changelog Word file not found.');
+      return;
+    }
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    );
+    res.download(targetPath, 'LICH_SU_THAY_DOI_DU_AN.docx');
+  });
+
+  // Mục 5.2: Gắn Vite middleware ở chế độ dev hoặc phục vụ thư mục dist ở production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

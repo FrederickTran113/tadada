@@ -1,3 +1,14 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/objectRecognition.ts
+ * VAI TRÒ: Bộ nhận diện vật thể lai đa tầng trên ảnh tĩnh tải lên (COCO + ImageNet + ROI tay)
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Nạp ảnh, chuẩn hóa kích thước & khởi chạy 3 mô hình thị giác
+ *   - PHẦN 2: Vòng quét COCO toàn khung & quét phóng to mặt bàn (Zoom pass)
+ *   - PHẦN 3: Quét sâu vùng tay cầm, cổ tay và góc toàn cảnh + đánh giá ngữ cảnh AI
+ * ============================================================================
+ */
+
 import type { BotDetectedItem } from '../types';
 import {
   getImageClassifierSafe,
@@ -27,6 +38,11 @@ import {
   toSafeRoi,
 } from './roiHelpers';
 
+// ============================================================================
+// PHẦN 1: NẠP ẢNH, CHUẨN HÓA KÍCH THƯỚC & KHỞI CHẠY 3 MÔ HÌNH THỊ GIÁC
+// ============================================================================
+
+/** Nhận diện và phân tích ngữ cảnh sử dụng vật thể từ file ảnh người dùng tải lên */
 export async function recognizeObjectsInImageFile(
   file: File,
   lang: 'vi' | 'en' = 'vi'
@@ -73,7 +89,11 @@ export async function recognizeObjectsInImageFile(
   const handRes = handLandmarker ? handLandmarker.detect(canvas) : null;
   const handBoxes = computeHandGripRegions(handRes?.landmarks || []);
 
-  // Primary full-frame COCO detections + Zoomed lower/center desk tile pass to catch tiny items (USB, eraser, sharpener, earbuds, fidget, candy)
+  // ============================================================================
+  // PHẦN 2: VÒNG QUÉT COCO TOÀN KHUNG & QUÉT PHÓNG TO MẶT BÀN (ZOOM PASS)
+  // ============================================================================
+
+  // Vòng 1A: Quét COCO toàn khung hình chính + chuẩn bị vùng crop bàn học để bắt vật nhỏ (USB, tẩy, đồ gọt, tai nghe, đồ chơi nhỏ)
   const res = detector.detect(canvas);
   const allDetections: {
     normBox: { x: number; y: number; width: number; height: number };
@@ -94,7 +114,7 @@ export async function recognizeObjectsInImageFile(
     });
   }
 
-  // Zoomed desk pass (center/lower 68% x 66% crop scaled up cleanly)
+  // Vòng 1B: Quét phóng to khu vực mặt bàn (vùng giữa/dưới 68% x 66%) để tăng độ nét cho dụng cụ nhỏ
   const cropRect = { x: 0.16, y: 0.28, w: 0.68, h: 0.66 };
   try {
     const zoomCanvas = document.createElement('canvas');
@@ -132,10 +152,10 @@ export async function recognizeObjectsInImageFile(
       }
     }
   } catch {
-    // Optional zoom pass fallback
+    // Bỏ qua nếu bước quét phóng to gặp lỗi
   }
 
-  // Locate person head/face zone heuristic from COCO 'person' detection (top 36% of person bbox)
+  // Xác định vùng đầu/mặt gần đúng từ khung 'person' của COCO (42% phần trên khung người)
   const personHeadBoxes = allDetections
     .filter((d) => normalizeObjectCategory(d.categories[0]?.categoryName || '') === 'person')
     .map((d) => ({
@@ -171,7 +191,7 @@ export async function recognizeObjectsInImageFile(
         });
         imageNetCats = clsRes.classifications?.[0]?.categories;
       } catch {
-        // Keep COCO fallback if ROI crop fails
+        // Giữ phân loại dự phòng từ COCO nếu cắt ROI thất bại
       }
     }
 
@@ -220,7 +240,11 @@ export async function recognizeObjectsInImageFile(
     });
   }
 
-  // Stage 2: Fingertip Pinch + Wrist + Hand ROI scans (catches small stationery, calculators, USBs, earbuds, smartwatches, rear/front phones)
+  // ============================================================================
+  // PHẦN 3: QUÉT SÂU VÙNG TAY CẦM, CỔ TAY, TOÀN CẢNH & ĐÁNH GIÁ NGỮ CẢNH AI
+  // ============================================================================
+
+  // Mục 3.1: Quét vùng kẹp đầu ngón tay + bàn tay + cổ tay (bắt bút, máy tính cầm tay, USB, tai nghe, đồng hồ thông minh, điện thoại)
   if (handBoxes.length > 0 && classifier) {
     for (const h of handBoxes) {
       const scanBoxes: { box: { x: number; y: number; width: number; height: number }; isWristProbe?: boolean }[] = [
@@ -242,7 +266,7 @@ export async function recognizeObjectsInImageFile(
           const isHardStationery = studyHit && STUDY_TOOL_CATEGORIES.has(studyHit.category);
           const maxPhoneSurface = Math.max(surface.backScore, surface.frontScore);
 
-          // Rubik's Cube (Đồ chơi) in hand ROI
+          // Kiểm tra khối Rubik (Đồ chơi) trong vùng tay cầm
           if (
             !sb.isWristProbe &&
             surface.rubikScore >= 0.62 &&
@@ -272,7 +296,7 @@ export async function recognizeObjectsInImageFile(
             }
           }
 
-          // Calculator surface evidence takes precedence over smartphone surface heuristics
+          // Ưu tiên bằng chứng bề mặt Máy tính cầm tay trước khi xét điện thoại
           if (
             !sb.isWristProbe &&
             !isHardStationery &&
@@ -377,13 +401,13 @@ export async function recognizeObjectsInImageFile(
             }
           }
         } catch {
-          // Ignore hand ROI probe error
+          // Bỏ qua lỗi khi rà quét ROI bàn tay
         }
       }
     }
   }
 
-  // Stage 3: Full-frame + Quadrants + Upper Decor Wall scan (detects potted plants, paintings, lamps, calculators, desk items if COCO missed)
+  // Mục 3.2: Quét dự phòng toàn khung và các góc phần tư nếu COCO bỏ sót toàn bộ vật thể
   const nonPersonItems = rawItems.filter((r) => r.category !== 'person');
   if (classifier && nonPersonItems.length === 0) {
     const probeRois: {
@@ -524,7 +548,7 @@ export async function recognizeObjectsInImageFile(
           break;
         }
       } catch {
-        // Skip failed probe
+        // Bỏ qua vùng quét nếu phân loại lỗi
       }
     }
   }
@@ -543,12 +567,12 @@ export async function recognizeObjectsInImageFile(
   const nonPerson = deduped.filter((d) => d.category !== 'person');
   const finalRaw = nonPerson.length > 0 ? nonPerson : deduped;
 
-  // Check whether genuine study tools exist in the same photo (crucial for laptop/tablet context evaluation)
+  // Mục 3.3: Kiểm tra sự hiện diện của dụng cụ học tập trong ảnh để suy luận ngữ cảnh cho Laptop / Máy tính bảng
   const hasStudyToolsInScene = finalRaw.some(
     (item) => getObjectRole(item.category) === 'study' && item.category !== 'person'
   );
 
-  // Run Chatbox AI Contextual Evaluator on every detected object
+  // Chạy bộ đánh giá ngữ cảnh AI cục bộ cho từng vật thể đã phát hiện
   const evaluatedItems: BotDetectedItem[] = finalRaw.slice(0, 14).map((item) => {
     const evaluation = evaluateObjectContextWithBot({
       category: item.category,

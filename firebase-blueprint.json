@@ -80,6 +80,12 @@
           "minLength": 1,
           "maxLength": 64
         },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Optional manually entered phone number stored in Cloud Storage.",
+          "maxLength": 24,
+          "pattern": "^[+0-9().\\s-]{0,24}$"
+        },
         "birthYear": {
           "type": "integer",
           "description": "Birth year."

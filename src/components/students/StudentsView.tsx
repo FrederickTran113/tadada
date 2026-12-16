@@ -1,8 +1,18 @@
+/**
+ * TỆP: src/components/students/StudentsView.tsx
+ * VAI TRÒ: Màn hình quản lý danh sách hồ sơ học sinh, trạng thái đồng ý sinh trắc học, nhập/xuất CSV và xem Habit Baseline.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khai báo Props, state tìm kiếm / lọc và dữ liệu chi tiết hồ sơ đang chọn
+ *   - PHẦN 2: Các hàm xử lý thêm/sửa, bật tắt quyền đồng ý sinh trắc & nhập file CSV
+ *   - PHẦN 3: Bảng danh sách hồ sơ & bảng xem chi tiết Habit Baseline
+ *   - PHẦN 4: Hộp thoại thêm mới / chỉnh sửa thông tin hồ sơ
+ */
 import { useRef, useState } from 'react';
 import {
   Download,
   Edit3,
   Eye,
+  Phone,
   Plus,
   Search,
   ShieldCheck,
@@ -15,10 +25,18 @@ import {
 import type { Gender, StorageSnapshot, StudentProfile } from '../../types';
 import { tr } from '../../lib/i18n';
 import { parseCsvRows } from '../../lib/csvUtils';
-import { createNewStudent, downloadFile, studentsToCsv } from '../../lib/storageClient';
+import {
+  createNewStudent,
+  downloadFile,
+  isValidPhoneNumberInput,
+  PHONE_NUMBER_MAX_LENGTH,
+  sanitizePhoneNumber,
+  studentsToCsv,
+} from '../../lib/storageClient';
 import { GlassButton, GlassCard } from '../GlassTouch';
 import { EmptyState, ModalShell, SectionHeader } from '../DashboardPrimitives';
 
+// PHẦN 1: Khai báo Props, state tìm kiếm / lọc và dữ liệu chi tiết hồ sơ đang chọn
 export interface StudentsViewProps {
   storage: StorageSnapshot;
   canDelete?: boolean;
@@ -48,10 +66,12 @@ export function StudentsView({
   const csvInputRef = useRef<HTMLInputElement | null>(null);
 
   const filtered = storage.students.filter((s) => {
+    const q = search.toLowerCase();
     const matchText =
-      s.name.toLowerCase().includes(search.toLowerCase()) ||
-      s.id.toLowerCase().includes(search.toLowerCase()) ||
-      s.className.toLowerCase().includes(search.toLowerCase());
+      s.name.toLowerCase().includes(q) ||
+      s.id.toLowerCase().includes(q) ||
+      s.className.toLowerCase().includes(q) ||
+      (s.phoneNumber || '').toLowerCase().includes(q);
     if (!matchText) return false;
     if (statusFilter === 'ready') return s.habitBaseline.ready;
     if (statusFilter === 'learning') return !s.habitBaseline.ready;
@@ -68,6 +88,7 @@ export function StudentsView({
         .sort((a, b) => new Date(b.endedAt).getTime() - new Date(a.endedAt).getTime())
     : [];
 
+  // PHẦN 2: Các hàm xử lý thêm/sửa, bật tắt quyền đồng ý sinh trắc & nhập file CSV
   const openNew = () => {
     setIsNew(true);
     setFormError('');
@@ -88,10 +109,25 @@ export function StudentsView({
       );
       return;
     }
+    const rawPhone = editing.phoneNumber || '';
+    if (!isValidPhoneNumberInput(rawPhone)) {
+      setFormError(
+        tr(
+          lang,
+          'Số điện thoại chỉ gồm chữ số, khoảng trắng, dấu +, (), -, . (tối đa 24 ký tự).',
+          'Phone number may contain digits, spaces, +, (), -, . (max 24 chars).'
+        )
+      );
+      return;
+    }
+    const normalizedStudent: StudentProfile = {
+      ...editing,
+      phoneNumber: sanitizePhoneNumber(rawPhone),
+    };
     if (isNew) {
-      await onAddStudentObj(editing);
+      await onAddStudentObj(normalizedStudent);
     } else {
-      await onUpdateStudent(editing);
+      await onUpdateStudent(normalizedStudent);
     }
     setEditing(null);
   };
@@ -125,6 +161,7 @@ export function StudentsView({
           parsed.push(
             createNewStudent(cols[1], {
               id: cols[0],
+              phoneNumber: cols[12] || '',
               birthYear: Number(cols[2]) || 2014,
               gender: cols[3] === 'Nam' || cols[3] === 'Nữ' ? cols[3] : 'Khác',
               className: storage.settings.className,
@@ -214,6 +251,7 @@ export function StudentsView({
         }
       />
 
+      {/* PHẦN 3: Bảng danh sách hồ sơ & khung xem chi tiết Habit Baseline */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         <GlassCard interactive={false} className={`${inspectedStudent ? 'xl:col-span-7' : 'xl:col-span-12'} rounded-3xl p-5 sm:p-6 space-y-4`}>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -223,7 +261,7 @@ export function StudentsView({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder={tr(lang, 'Tìm theo tên, mã hoặc nhóm...', 'Search by name, ID, or group...')}
+                placeholder={tr(lang, 'Tìm theo tên, mã, SĐT hoặc nhóm...', 'Search by name, ID, phone, or group...')}
                 className="glass-input w-full rounded-xl pl-9 pr-3 py-2 text-sm min-h-[42px]"
               />
             </div>
@@ -284,8 +322,16 @@ export function StudentsView({
                           >
                             {s.name}
                           </button>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {s.className} · {s.habitBaseline.ready ? tr(lang, 'Đủ mốc', 'Ready') : tr(lang, 'Đang học', 'Learning')}
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span>
+                              {s.className} · {s.habitBaseline.ready ? tr(lang, 'Đủ mốc', 'Ready') : tr(lang, 'Đang học', 'Learning')}
+                            </span>
+                            {s.phoneNumber && (
+                              <span className="inline-flex items-center gap-1 font-mono text-blue-600 dark:text-cyan-400">
+                                <Phone className="w-3 h-3" />
+                                {s.phoneNumber}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="py-3">
@@ -393,6 +439,14 @@ export function StudentsView({
                   {inspectedStudent.id} · {inspectedStudent.className} · {inspectedStudent.gender} ({inspectedStudent.birthYear})
                 </div>
                 <h2 className="text-lg sm:text-xl font-bold mt-0.5">{inspectedStudent.name}</h2>
+                <div className="mt-1 flex items-center gap-1.5 text-xs font-mono text-slate-600 dark:text-slate-300">
+                  <Phone className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400 shrink-0" />
+                  <span>
+                    {inspectedStudent.phoneNumber
+                      ? inspectedStudent.phoneNumber
+                      : tr(lang, 'Chưa nhập số điện thoại', 'No phone number entered')}
+                  </span>
+                </div>
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -476,6 +530,7 @@ export function StudentsView({
         )}
       </div>
 
+      {/* PHẦN 4: Hộp thoại thêm mới / chỉnh sửa thông tin hồ sơ */}
       <ModalShell open={Boolean(editing)} onClose={() => setEditing(null)} maxWidth="max-w-md">
         {editing && (
           <>
@@ -502,6 +557,23 @@ export function StudentsView({
                   value={editing.name}
                   onChange={(e) => setEditing({ ...editing, name: e.target.value })}
                   className="glass-input w-full rounded-xl px-3.5 py-2.5"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                  <Phone className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400" />
+                  <span>{tr(lang, 'Số điện thoại (nhập tay, lưu Storage)', 'Phone Number (manual, saved in Storage)')}</span>
+                </span>
+                <input
+                  type="tel"
+                  value={editing.phoneNumber || ''}
+                  maxLength={PHONE_NUMBER_MAX_LENGTH}
+                  placeholder={tr(lang, 'Ví dụ: 0901 234 567', 'e.g. +84 901 234 567')}
+                  onChange={(e) => {
+                    setEditing({ ...editing, phoneNumber: e.target.value });
+                    if (formError) setFormError('');
+                  }}
+                  className="glass-input w-full rounded-xl px-3.5 py-2.5 font-mono"
                 />
               </label>
               <div className="grid grid-cols-2 gap-3">

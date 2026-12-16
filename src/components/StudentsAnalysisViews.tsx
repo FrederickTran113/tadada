@@ -1,3 +1,13 @@
+/**
+ * TỆP: src/components/StudentsAnalysisViews.tsx
+ * VAI TRÒ: Màn hình Trợ lý ảo thông minh & Phân tích Sinh trắc học (SEI, EAR/MAR, PERCLOS, Chatbox AI, nhận diện ảnh đồ vật và phòng kiểm thử Ma trận nhầm lẫn).
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Tái xuất StudentsView, kiểu dữ liệu kiểm thử & biểu đồ thu nhỏ MiniSeiAlertSvg
+ *   - PHẦN 2: Thành phần chính AnalysisView — State, tổng hợp chỉ số sinh trắc học & dựng chuỗi timeline
+ *   - PHẦN 3: Xử lý chat với Trợ lý nền, nhận diện ảnh tĩnh và chạy đánh giá Ma trận nhầm lẫn
+ *   - PHẦN 4: Giao diện đồ thị SEI tương tác, báo cáo đánh giá & khung Chatbox AI
+ *   - PHẦN 5: Cột thống kê cảnh báo 5-lần, theo dõi Tic tham khảo & phòng kiểm thử Điện thoại vs Máy tính cầm tay
+ */
 import { type Dispatch, type SetStateAction, useEffect, useRef, useState } from 'react';
 import {
   Activity,
@@ -34,9 +44,8 @@ import { recognizeObjectsInImageFile } from '../lib/objectRecognition';
 import { GlassButton, GlassCard } from './GlassTouch';
 import { EmptyState, KpiCard, SectionHeader } from './DashboardPrimitives';
 
+// PHẦN 1: Tái xuất StudentsView, kiểu dữ liệu kiểm thử & biểu đồ thu nhỏ MiniSeiAlertSvg
 export { StudentsView } from './students/StudentsView';
-
-
 
 export interface LiveStreamPoint {
   label: string;
@@ -216,6 +225,7 @@ function MiniSeiAlertSvg({
   );
 }
 
+// PHẦN 2: Thành phần chính AnalysisView — State, tổng hợp chỉ số sinh trắc học & dựng chuỗi timeline
 export function AnalysisView({
   storage,
   selectedStudentId,
@@ -320,7 +330,7 @@ export function AnalysisView({
     storage.analyses[0] ||
     null;
 
-  // Real Biometric Aggregates from targetSessions
+  // Tính chỉ số sinh trắc học tổng hợp từ danh sách phiên đo đạt điều kiện lọc
   const avgEar = targetSessions.length
     ? (targetSessions.reduce((acc, s) => acc + s.avgEar, 0) / targetSessions.length).toFixed(3)
     : student
@@ -477,6 +487,7 @@ export function AnalysisView({
 
   const maxPointAlerts = Math.max(1, ...points.map((p) => p.alerts || 0));
 
+  // PHẦN 3: Xử lý chat với Trợ lý nền, nhận diện ảnh tĩnh và chạy đánh giá Ma trận nhầm lẫn
   const handleRunBotNow = async () => {
     setBotError('');
     setAnalyzing(true);
@@ -538,7 +549,7 @@ export function AnalysisView({
     }
 
     let finalReplyText = res.replyText;
-    // Enhance natural-language Q&A via server Gemini when online and not a direct chart/sync macro
+    // Khi trực tuyến và câu hỏi là ngôn ngữ tự nhiên (không phải lệnh vẽ biểu đồ/lưu nhanh), hỏi thêm Gemini ở server
     const looksNaturalQuestion =
       res.syncAction === 'none' && raw.length >= 12 && typeof navigator !== 'undefined' && navigator.onLine;
     if (looksNaturalQuestion) {
@@ -558,7 +569,7 @@ export function AnalysisView({
           onSelectStudent(aiAnswer.suggestedChartStudentId);
         }
       } catch {
-        // Keep local grounded bot summary seamlessly when Gemini or network is unavailable
+        // Nếu Gemini hoặc mạng lỗi thì giữ nguyên câu trả lời phân tích cục bộ
       } finally {
         setAnalyzing(false);
       }
@@ -734,7 +745,7 @@ export function AnalysisView({
         </div>
       )}
 
-      {/* Date Filter + Biometric KPI Summary Strip */}
+      {/* Mục 3.1: Bộ lọc thời gian và dải chỉ số KPI sinh trắc học */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           <Calendar className="w-4 h-4 text-slate-400 mr-1" />
@@ -764,7 +775,7 @@ export function AnalysisView({
         </span>
       </div>
 
-      {/* Real EAR / MAR / PERCLOS / BPM Analytics Strip */}
+      {/* Dải 4 thẻ KPI: EAR, MAR, PERCLOS và ngưỡng Gaze / Tư thế đầu */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
           index={0}
@@ -800,7 +811,7 @@ export function AnalysisView({
         />
       </div>
 
-      {/* Main Interactive Chart + Background Bot Insights */}
+      {/* PHẦN 4: Đồ thị SEI tương tác, báo cáo đánh giá & khung Chatbox AI */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <GlassCard interactive={false} className="lg:col-span-2 rounded-3xl p-5 sm:p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1264,7 +1275,7 @@ export function AnalysisView({
             </div>
           )}
 
-          {/* Session Comparison Card (Latest vs Previous Real Session) */}
+          {/* Mục 4.1: Thẻ so sánh nhanh phiên gần nhất với phiên liền trước */}
           {latestSession && (
             <div className="glass-subtle rounded-2xl p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
@@ -1301,7 +1312,7 @@ export function AnalysisView({
             </div>
           )}
 
-          {/* Auto-Evaluation Report Card */}
+          {/* Mục 4.2: Thẻ báo cáo đánh giá tự động đã đồng bộ Storage */}
           {matchingAnalysis && (
             <div className="glass-subtle rounded-2xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1357,7 +1368,7 @@ export function AnalysisView({
             </div>
           )}
 
-          {/* Integrated Background Bot Interactive Chatbox Console */}
+          {/* Mục 4.3: Khung Chatbox AI điều khiển, hỏi đáp Storage & nhận diện vật thể từ ảnh */}
           <div className="glass-subtle rounded-2xl p-5 space-y-4 border border-blue-500/20 dark:border-cyan-400/20">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-bold text-sm sm:text-base">
@@ -1700,7 +1711,7 @@ export function AnalysisView({
           </div>
         </GlassCard>
 
-        {/* Right Column: 5-Episode Alert Summary + DSM-5 Tic Reference */}
+        {/* PHẦN 5: Cột phải — Thống kê cảnh báo 5-lần & bảng theo dõi Tic tham khảo */}
         <div className="space-y-5">
           <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-4">
             <h2 className="text-base sm:text-lg font-bold flex items-center gap-2">
@@ -1756,24 +1767,34 @@ export function AnalysisView({
             </div>
             <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 border-t border-slate-200/70 dark:border-white/10 pt-3">
               <div className="font-semibold text-slate-800 dark:text-slate-100">
+                {tr(lang, '9 biểu hiện khuôn mặt quan sát (cửa sổ 4–5 phút)', '9 Observed Facial Expressions (4–5 min window)')}
+              </div>
+              <p className="text-[11px] leading-relaxed">
+                {tr(
+                  lang,
+                  'Chớp/nháy mắt lặp lại · Nheo/nhắm chặt mắt · Đảo mắt · Nhăn mũi · Nhăn mặt · Mím/chu/kéo môi · Há miệng/cử động hàm · Phồng má/co cơ má · Thè/cử động lưỡi.',
+                  'Rapid blinking · Eye squeezing · Eye rolling · Nose scrunch · Facial grimace · Lip press/pucker/pull · Jaw movement · Cheek puff/twitch · Tongue movement.'
+                )}
+              </p>
+              <div className="font-semibold text-slate-800 dark:text-slate-100 pt-1">
                 {tr(lang, 'Mốc thời gian tham khảo (DSM-5)', 'DSM-5 Reference Milestones')}
               </div>
               <p>· {tr(lang, '< 4 tuần: Co giật cơ sinh lý tạm thời (thiếu ngủ, mỏi mắt).', '< 4 weeks: Temporary physiological muscle twitching.')}</p>
               <p>· {tr(lang, '4 tuần – 1 năm: Khoảng theo dõi rối loạn tíc nhất thời.', '4 weeks – 1 year: Provisional tic disorder monitoring window.')}</p>
               <p>· {tr(lang, '> 1 năm: Chỉ chuyên khoa Thần kinh / Tâm thần nhi kết luận.', '> 1 year: Specialist neurology/psychiatry evaluation required.')}</p>
             </div>
-            <div className="text-[11px] p-3 rounded-xl bg-amber-500/12 text-amber-800 dark:text-amber-200 leading-relaxed">
+            <div className="text-[11px] p-3 rounded-xl border border-yellow-400/60 bg-yellow-400/15 text-yellow-950 dark:text-yellow-100 leading-relaxed">
               {tr(
                 lang,
-                'Đây KHÔNG phải chẩn đoán y khoa. Camera chỉ ghi nhận mẫu hình cử động lặp lại; mọi kết luận thuộc về bác sĩ chuyên khoa.',
-                'This is NOT a medical diagnosis. The camera only notes repeated movement patterns; any clinical conclusion belongs to a specialist.'
+                'Khi xuất hiện lặp lại trong 4–5 phút, hệ thống phát thông báo màu vàng ("có dấu hiệu bệnh tic"). Đây KHÔNG phải chẩn đoán y khoa; mọi kết luận thuộc về bác sĩ chuyên khoa.',
+                'When repeated signs occur within a 4–5 min window, a yellow notice is shown. This is NOT a medical diagnosis; clinical conclusion belongs to a specialist.'
               )}
             </div>
           </GlassCard>
         </div>
       </div>
 
-      {/* Real Fine-Grained Smartphone vs Handheld Calculator Confusion Matrix Lab */}
+      {/* Mục 5.1: Phòng kiểm thử & Ma trận nhầm lẫn Điện thoại vs Máy tính cầm tay */}
       <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>

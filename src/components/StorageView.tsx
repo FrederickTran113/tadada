@@ -1,4 +1,14 @@
-import { useRef, useState } from 'react';
+/**
+ * TỆP: src/components/StorageView.tsx
+ * VAI TRÒ: Màn hình Kho lưu trữ Cloud Storage — quản lý hồ sơ, phân quyền Giáo viên qua Gmail, bảng viết tay thói quen và kho vật thể YOLO.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Hằng số bảng màu bút, thẻ nghiên cứu & khai báo Props
+ *   - PHẦN 2: State, bảng vẽ viết tay SVG, xuất/nhập JSON & xử lý lời mời Giáo viên
+ *   - PHẦN 3: Thẻ KPI dung lượng & Trung tâm mời Giáo viên qua Gmail
+ *   - PHẦN 4: Danh sách hồ sơ bên trái & chi tiết thói quen / ghi chú viết tay / cảnh báo bên phải
+ *   - PHẦN 5: Bảng kho dữ liệu vật thể YOLO lưu trên Cloud Firestore
+ */
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -12,6 +22,7 @@ import {
   HardDrive,
   Mail,
   PenTool,
+  Phone,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -42,10 +53,17 @@ import {
   getPrimaryGroupLabelVi,
   getPrimaryObjectCategoryGroup,
 } from '../lib/objectLabels';
-import { downloadFile, sessionsToCsv } from '../lib/storageClient';
+import {
+  downloadFile,
+  isValidPhoneNumberInput,
+  PHONE_NUMBER_MAX_LENGTH,
+  sanitizePhoneNumber,
+  sessionsToCsv,
+} from '../lib/storageClient';
 import { EmptyState, KpiCard, SectionHeader } from './DashboardPrimitives';
 import { GlassButton, GlassCard } from './GlassTouch';
 
+// PHẦN 1: Hằng số bảng màu bút, thẻ nghiên cứu & khai báo Props
 const PEN_COLORS = [
   { label: 'Blue', value: '#3B82F6' },
   { label: 'Cyan', value: '#06B6D4' },
@@ -86,7 +104,7 @@ interface StorageViewProps {
   onDeclineOrLeaveInvite: (invite: TeacherInvite) => Promise<void>;
   onSelectStudent: (id: string) => void;
   onUpdateStudent: (student: StudentProfile) => Promise<void>;
-  onAddStudent: (name: string) => Promise<StudentProfile>;
+  onAddStudent: (name: string, phoneNumber?: string) => Promise<StudentProfile>;
   onResetPersonHabits: (studentId: string) => Promise<void>;
   onDeleteObject: (objectId: string) => Promise<void>;
   onImportSnapshot: (incoming: Partial<StorageSnapshot>) => Promise<void>;
@@ -133,13 +151,18 @@ export function StorageView({
   const [feedback, setFeedback] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
   const [newPersonName, setNewPersonName] = useState('');
+  const [newPersonPhone, setNewPersonPhone] = useState('');
+  const [newPersonError, setNewPersonError] = useState('');
+  const [phoneDraft, setPhoneDraft] = useState('');
+  const [phoneError, setPhoneError] = useState('');
+  const [savingPhone, setSavingPhone] = useState(false);
   const [confirmResetId, setConfirmResetId] = useState<string | null>(null);
   const [inviteGmail, setInviteGmail] = useState('');
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteError, setInviteError] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Interactive SVG Handwriting Pad state (420 x 160 logical coordinates)
+  // PHẦN 2: State, bảng vẽ viết tay SVG (hệ tọa độ 420 x 160), xuất/nhập JSON & lời mời Giáo viên
   const padSvgRef = useRef<SVGSVGElement | null>(null);
   const [padPaths, setPadPaths] = useState<string[]>([]);
   const [activeStroke, setActiveStroke] = useState<string>('');
@@ -148,14 +171,22 @@ export function StorageView({
   const drawingPointerIdRef = useRef<number | null>(null);
   const lastPadPtRef = useRef<{ x: number; y: number } | null>(null);
 
-  const filteredStudents = storage.students.filter(
-    (s) =>
-      s.name.toLowerCase().includes(search.toLowerCase()) ||
-      s.id.toLowerCase().includes(search.toLowerCase())
-  );
+  const filteredStudents = storage.students.filter((s) => {
+    const q = search.toLowerCase();
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.id.toLowerCase().includes(q) ||
+      (s.phoneNumber || '').toLowerCase().includes(q)
+    );
+  });
 
   const activeStudent =
     storage.students.find((s) => s.id === selectedStudentId) || storage.students[0] || null;
+
+  useEffect(() => {
+    setPhoneDraft(activeStudent?.phoneNumber || '');
+    setPhoneError('');
+  }, [activeStudent?.id, activeStudent?.phoneNumber]);
   const personSessions = activeStudent
     ? storage.sessions.filter((ses) => ses.studentId === activeStudent.id)
     : [];
@@ -175,11 +206,64 @@ export function StorageView({
   const handleCreatePerson = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPersonName.trim()) return;
-    const created = await onAddStudent(newPersonName.trim());
+    if (!isValidPhoneNumberInput(newPersonPhone)) {
+      setNewPersonError(
+        tr(
+          lang,
+          'Số điện thoại chỉ gồm chữ số, khoảng trắng, dấu +, (), -, . (tối đa 24 ký tự).',
+          'Phone number may contain digits, spaces, +, (), -, . (max 24 chars).'
+        )
+      );
+      return;
+    }
+    setNewPersonError('');
+    const cleanPhone = sanitizePhoneNumber(newPersonPhone);
+    const created = await onAddStudent(newPersonName.trim(), cleanPhone);
     onSelectStudent(created.id);
     setNewPersonName('');
+    setNewPersonPhone('');
     setShowAddForm(false);
     notify(tr(lang, `Đã tạo hồ sơ Storage cho ${created.name}.`, `Created Storage vault for ${created.name}.`));
+  };
+
+  const handleSavePhone = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!activeStudent || savingPhone) return;
+    if (!isValidPhoneNumberInput(phoneDraft)) {
+      setPhoneError(
+        tr(
+          lang,
+          'Số điện thoại chỉ gồm chữ số, khoảng trắng, dấu +, (), -, . (tối đa 24 ký tự).',
+          'Phone number may contain digits, spaces, +, (), -, . (max 24 chars).'
+        )
+      );
+      return;
+    }
+    const cleanPhone = sanitizePhoneNumber(phoneDraft);
+    setPhoneError('');
+    setSavingPhone(true);
+    try {
+      await onUpdateStudent({
+        ...activeStudent,
+        phoneNumber: cleanPhone,
+      });
+      setPhoneDraft(cleanPhone);
+      notify(
+        cleanPhone
+          ? tr(
+              lang,
+              `Đã lưu số điện thoại "${cleanPhone}" cho ${activeStudent.name} vào Storage.`,
+              `Saved phone number "${cleanPhone}" for ${activeStudent.name} to Storage.`
+            )
+          : tr(
+              lang,
+              `Đã xóa số điện thoại của ${activeStudent.name} trên Storage.`,
+              `Cleared phone number for ${activeStudent.name} in Storage.`
+            )
+      );
+    } finally {
+      setSavingPhone(false);
+    }
   };
 
   const beginEdit = () => {
@@ -469,7 +553,7 @@ export function StorageView({
       />
 
       {showAddForm && (
-        <GlassCard interactive={false} className="rounded-2xl p-4 sm:p-5 border border-blue-500/30">
+        <GlassCard interactive={false} className="rounded-2xl p-4 sm:p-5 border border-blue-500/30 space-y-2">
           <form onSubmit={handleCreatePerson} className="flex flex-col sm:flex-row gap-2.5">
             <input
               type="text"
@@ -480,6 +564,20 @@ export function StorageView({
               maxLength={64}
               className="glass-input flex-1 rounded-xl px-4 py-2.5 text-sm min-h-[44px]"
             />
+            <div className="relative sm:w-64">
+              <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="tel"
+                value={newPersonPhone}
+                onChange={(e) => {
+                  setNewPersonPhone(e.target.value);
+                  if (newPersonError) setNewPersonError('');
+                }}
+                placeholder={tr(lang, 'Số điện thoại (tùy chọn)', 'Phone number (optional)')}
+                maxLength={PHONE_NUMBER_MAX_LENGTH}
+                className="glass-input w-full rounded-xl pl-10 pr-3.5 py-2.5 text-sm min-h-[44px] font-mono"
+              />
+            </div>
             <div className="flex gap-2">
               <GlassButton
                 type="submit"
@@ -491,13 +589,19 @@ export function StorageView({
                 <span>{tr(lang, 'Tạo Storage', 'Create')}</span>
               </GlassButton>
               <GlassButton
-                onClick={() => setShowAddForm(false)}
+                onClick={() => {
+                  setShowAddForm(false);
+                  setNewPersonError('');
+                }}
                 className="min-h-[44px] px-3.5 py-2 rounded-xl text-sm"
               >
                 <X className="w-4 h-4" />
               </GlassButton>
             </div>
           </form>
+          {newPersonError && (
+            <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{newPersonError}</p>
+          )}
         </GlassCard>
       )}
 
@@ -508,7 +612,7 @@ export function StorageView({
         </div>
       )}
 
-      {/* Storage Data Overview & Usage KPI Strip */}
+      {/* PHẦN 3: Dải KPI dung lượng Storage & trung tâm chia sẻ quyền Giáo viên */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <KpiCard
           index={0}
@@ -544,7 +648,7 @@ export function StorageView({
         />
       </div>
 
-      {/* Shared Teacher Storage & Gmail Invitation Hub */}
+      {/* Mục 3.1: Trung tâm mời Giáo viên qua Gmail & chuyển kho dữ liệu */}
       <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3.5 border-b border-slate-200/60 dark:border-slate-700/50">
           <div className="space-y-1">
@@ -586,7 +690,7 @@ export function StorageView({
           </div>
         </div>
 
-        {/* Pending Invitations addressed to current user's Gmail */}
+        {/* Danh sách lời mời đang chờ xác nhận gửi tới Gmail hiện tại */}
         {pendingReceivedInvites.length > 0 && (
           <div className="space-y-2.5">
             <div className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
@@ -630,7 +734,7 @@ export function StorageView({
           </div>
         )}
 
-        {/* Active Shared Mode Notice (when viewing another owner's Storage as Teacher) */}
+        {/* Thông báo chế độ Giáo viên khi đang xem kho chung của chủ sở hữu khác */}
         {currentRole === 'teacher' && activeSharedInvite ? (
           <div className="glass-subtle rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-emerald-400/40">
             <div className="space-y-1 text-xs sm:text-sm">
@@ -672,7 +776,7 @@ export function StorageView({
             </div>
           </div>
         ) : (
-          /* Owner Invite Management Form + Sent Invites List */
+          /* Biểu mẫu gửi lời mời Gmail & danh sách lời mời đã gửi (chỉ Chủ kho thấy) */
           <div className="space-y-4">
             <form onSubmit={handleSubmitInvite} className="flex flex-col sm:flex-row gap-2.5">
               <div className="relative flex-1">
@@ -771,9 +875,9 @@ export function StorageView({
         )}
       </GlassCard>
 
-      {/* Split Layout: People List + Selected Person Vault */}
+      {/* PHẦN 4: Bố cục 2 cột — Danh sách hồ sơ (trái) và Kho chi tiết cá nhân (phải) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Sidebar: People in Storage */}
+        {/* Cột trái: Danh sách người dùng trong Storage */}
         <GlassCard interactive={false} className="lg:col-span-4 rounded-3xl p-4 sm:p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-bold">{tr(lang, 'Danh sách trong Storage', 'Stored People')}</h2>
@@ -788,7 +892,7 @@ export function StorageView({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={tr(lang, 'Tìm theo tên hoặc mã...', 'Search by name or ID...')}
+              placeholder={tr(lang, 'Tìm theo tên, mã hoặc SĐT...', 'Search by name, ID, or phone...')}
               className="glass-input w-full rounded-xl pl-9 pr-3 py-2.5 text-sm min-h-[44px]"
             />
           </div>
@@ -814,6 +918,12 @@ export function StorageView({
                         <div className={`text-xs mt-0.5 truncate ${selected ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'}`}>
                           {st.stats.sessions} {tr(lang, 'phiên', 'sessions')} · {st.stats.alertCount} {tr(lang, 'cảnh báo', 'alerts')} · {st.stats.distractionStreak}/5
                         </div>
+                        {st.phoneNumber && (
+                          <div className={`text-[11px] mt-0.5 font-mono truncate inline-flex items-center gap-1 ${selected ? 'text-cyan-100' : 'text-blue-600 dark:text-cyan-400'}`}>
+                            <Phone className="w-3 h-3 shrink-0" />
+                            <span>{st.phoneNumber}</span>
+                          </div>
+                        )}
                       </div>
                       <div className="text-right shrink-0">
                         <div className="font-mono tabular-nums text-sm font-bold">
@@ -849,7 +959,7 @@ export function StorageView({
           )}
         </GlassCard>
 
-        {/* Right Detail: Selected Person's Habit, Alerts & Session Storage */}
+        {/* Cột phải: Thói quen, ghi chú, cảnh báo & lịch sử phiên đo của người đang chọn */}
         <div className="lg:col-span-8 space-y-5">
           {activeStudent ? (
             <>
@@ -919,7 +1029,53 @@ export function StorageView({
                   </div>
                 </div>
 
-                {/* Background Bot Auto-Written Student Evaluation Description */}
+                {/* Nhập bằng tay & lưu số điện thoại cá nhân trực tiếp vào Storage */}
+                <form
+                  onSubmit={handleSavePhone}
+                  className="glass-subtle rounded-2xl p-3.5 sm:p-4 space-y-2 border border-slate-200/70 dark:border-white/10"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                    <label
+                      htmlFor={`storage-phone-${activeStudent.id}`}
+                      className="text-xs font-bold flex items-center gap-1.5 text-slate-700 dark:text-slate-200 shrink-0"
+                    >
+                      <Phone className="w-4 h-4 text-blue-600 dark:text-cyan-400 shrink-0" />
+                      <span>{tr(lang, 'Số điện thoại cá nhân (Storage):', 'Personal Phone (Storage):')}</span>
+                    </label>
+                    <div className="flex flex-1 items-center gap-2">
+                      <input
+                        id={`storage-phone-${activeStudent.id}`}
+                        type="tel"
+                        value={phoneDraft}
+                        onChange={(e) => {
+                          setPhoneDraft(e.target.value);
+                          if (phoneError) setPhoneError('');
+                        }}
+                        placeholder={tr(
+                          lang,
+                          'Nhập bằng tay số điện thoại (vd: 0901 234 567)...',
+                          'Enter phone number manually (e.g. +84 901 234 567)...'
+                        )}
+                        maxLength={PHONE_NUMBER_MAX_LENGTH}
+                        className="glass-input flex-1 rounded-xl px-3.5 py-2 text-sm font-mono min-h-[40px]"
+                      />
+                      <GlassButton
+                        type="submit"
+                        variant={sanitizePhoneNumber(phoneDraft) !== (activeStudent.phoneNumber || '') ? 'primary' : 'subtle'}
+                        disabled={savingPhone || sanitizePhoneNumber(phoneDraft) === (activeStudent.phoneNumber || '')}
+                        className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap disabled:opacity-55"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{savingPhone ? tr(lang, 'Đang lưu...', 'Saving...') : tr(lang, 'Lưu SĐT', 'Save Phone')}</span>
+                      </GlassButton>
+                    </div>
+                  </div>
+                  {phoneError && (
+                    <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{phoneError}</p>
+                  )}
+                </form>
+
+                {/* Mục 4.1: Mô tả đánh giá thói quen do Bot chạy ngầm tự động ghi */}
                 <div className="glass-subtle rounded-2xl p-4 space-y-2.5 border border-blue-500/20 dark:border-cyan-400/20">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-bold flex items-center gap-1.5 text-blue-700 dark:text-cyan-300">
@@ -983,7 +1139,7 @@ export function StorageView({
                   )}
                 </div>
 
-                {/* 5-Episode Distraction Meter */}
+                {/* Mục 4.2: Bộ đếm chu kỳ 5 lần mất tập trung */}
                 <div className="glass-subtle rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="space-y-1">
                     <div className="text-xs font-bold flex items-center gap-1.5">
@@ -1016,7 +1172,7 @@ export function StorageView({
                   </div>
                 </div>
 
-                {/* Personal Habit Biometric Grid */}
+                {/* Mục 4.3: Lưới thông số thói quen sinh trắc học cá nhân (chế độ xem / chỉnh sửa) */}
                 {!editingHabit ? (
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     {[
@@ -1123,7 +1279,7 @@ export function StorageView({
                   )
                 )}
 
-                {/* Personal Habit Notes: Self-Research + Handwriting Pad */}
+                {/* Mục 4.4: Ghi chú tự nghiên cứu & bảng vẽ viết tay */}
                 <div className="pt-3 border-t border-slate-200/60 dark:border-slate-700/50 space-y-5">
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1214,7 +1370,7 @@ export function StorageView({
                     )}
                   </div>
 
-                  {/* Interactive Handwriting Pad */}
+                  {/* Bảng vẽ ghi chú viết tay bằng chuột / cảm ứng / bút */}
                   <div className="pt-3 border-t border-slate-200/60 dark:border-slate-700/50 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="text-sm font-bold flex items-center gap-2">
@@ -1389,7 +1545,7 @@ export function StorageView({
                 </div>
               </GlassCard>
 
-              {/* Per-Person 5-Episode Alerts Stored */}
+              {/* Mục 4.5: Nhật ký các lần thông báo mốc 5 lần mất tập trung của hồ sơ */}
               <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-base font-bold flex items-center gap-2">
@@ -1442,7 +1598,7 @@ export function StorageView({
                 )}
               </GlassCard>
 
-              {/* Stored Sessions for this Student */}
+              {/* Mục 4.6: Bảng lịch sử các phiên đo đã lưu của hồ sơ */}
               <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-bold">
@@ -1529,7 +1685,7 @@ export function StorageView({
         </div>
       </div>
 
-      {/* YOLO Detected Objects Cloud Firestore Vault */}
+      {/* PHẦN 5: Kho lưu trữ vật thể YOLO đã nhận diện trên Cloud Firestore */}
       <GlassCard interactive={false} className="rounded-3xl p-5 sm:p-6 space-y-4">
         {(() => {
           const allObjects = storage.objects || [];

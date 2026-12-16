@@ -1,3 +1,13 @@
+/**
+ * TỆP: src/App.tsx
+ * VAI TRÒ: Vỏ ứng dụng chính — quản lý xác thực Google, kết nối Cloud Firestore, điều phối Camera AI, Trợ lý nền và điều hướng đa màn hình.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Nhập thư viện, nạp lười (lazy-load) các màn hình con & khai báo điều hướng
+ *   - PHẦN 2: Khởi tạo State chính, nạp sẵn mô hình AI nền & đồng bộ Auth / Firestore / Lời mời Giáo viên
+ *   - PHẦN 3: Các hàm xử lý nghiệp vụ Storage, nhận diện khuôn mặt, ngữ cảnh đồ vật & đồng bộ Trợ lý nền
+ *   - PHẦN 4: Xử lý trạng thái tải / cổng đăng nhập / lỗi kết nối
+ *   - PHẦN 5: Bố cục chính — Hình nền, thông báo nổi, thanh bên Desktop, tiêu đề và điều hướng Mobile
+ */
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
@@ -11,9 +21,11 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquare,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  PhoneCall,
   Settings,
   Share2,
   ShieldCheck,
@@ -80,7 +92,7 @@ import {
   formatBotObjectContextChatMessage,
   shouldTriggerGeminiObjectPrompt,
 } from './lib/backgroundBot';
-import { applySessionToStudent, createNewStudent } from './lib/storageClient';
+import { applySessionToStudent, createNewStudent, sanitizePhoneNumber } from './lib/storageClient';
 import { AuthGate } from './components/AuthGate';
 import { GlassButton } from './components/GlassTouch';
 import {
@@ -105,7 +117,17 @@ import {
   WALLPAPER_PRESETS,
   type WallpaperPrefs,
 } from './lib/wallpaperStore';
+import {
+  TIC_EMERGENCY_CALL_NUMBER,
+  buildSmsActionUri,
+  buildTelActionUri,
+  buildTicSmsBody,
+  dispatchTicSmsAndCall,
+  extractDialablePhone,
+  type TicDispatchResult,
+} from './lib/ticDispatch';
 
+// PHẦN 1: Nhập thư viện, nạp lười (lazy-load) các màn hình con & khai báo điều hướng
 const StorageView = lazy(() =>
   import('./components/StorageView').then((m) => ({ default: m.StorageView }))
 );
@@ -138,6 +160,7 @@ type NavTab =
   | 'reports'
   | 'settings';
 
+// PHẦN 2: Khởi tạo State chính, nạp sẵn mô hình AI nền & đồng bộ Auth / Firestore / Lời mời Giáo viên
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -169,6 +192,7 @@ export default function App() {
   const [liveDetectedObjects, setLiveDetectedObjects] = useState<LiveDetectedObject[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
   const [toastAlert, setToastAlert] = useState<AlertRecord | null>(null);
+  const [ticDispatchStatus, setTicDispatchStatus] = useState<TicDispatchResult | null>(null);
   const [statusNotice, setStatusNotice] = useState<UiToastNotice | null>(null);
   const [networkSync, setNetworkSync] = useState<NetworkSyncState>({
     online: true,
@@ -217,7 +241,7 @@ export default function App() {
     return subscribeNetworkAndSyncStatus(setNetworkSync);
   }, []);
 
-  // Prewarm WASM & Camera AI models silently in background once logged in so "Bật camera" starts near-instantly
+  // Nạp sẵn WASM và các mô hình AI thị giác chạy nền sau khi đăng nhập để bật camera tức thì
   useEffect(() => {
     if (!user || !storage) return;
     const delegate = storage.settings.camera.delegate;
@@ -236,7 +260,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [user, storage?.settings.camera.delegate, storage?.settings.camera.maxFaces]);
 
-  // Fetch public app URL (handles Cloud Run service URL)
+  // Lấy đường dẫn công khai của ứng dụng (hỗ trợ cả URL dịch vụ Cloud Run)
   useEffect(() => {
     let mounted = true;
     fetch('/api/public-info')
@@ -247,14 +271,14 @@ export default function App() {
         }
       })
       .catch(() => {
-        // Fallback stays window.location.origin
+        // Giữ giá trị mặc định window.location.origin nếu gọi API thất bại
       });
     return () => {
       mounted = false;
     };
   }, []);
 
-  // Mandatory Google Auth listener
+  // Lắng nghe trạng thái đăng nhập Google bắt buộc
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
@@ -284,7 +308,7 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Subscribe to Teacher Invites (sent as owner + received by user's Gmail)
+  // Đăng ký lắng nghe lời mời Giáo viên (đã gửi với tư cách Chủ kho và đã nhận qua Gmail)
   useEffect(() => {
     if (!user) return;
     let active = true;
@@ -301,7 +325,7 @@ export default function App() {
             if (active) setSentInvites(list);
           },
           () => {
-            // Keep UI functional if invite list fails
+            // Vẫn giữ UI hoạt động bình thường nếu chưa tải được danh sách lời mời gửi đi
           }
         );
         unsubReceived = subscribeReceivedTeacherInvites(
@@ -316,7 +340,7 @@ export default function App() {
           }
         );
       } catch {
-        // Handled by main storage subscription if root fails
+        // Lỗi khởi tạo kho gốc sẽ do luồng lắng nghe Storage chính xử lý
       }
     })();
 
@@ -327,7 +351,7 @@ export default function App() {
     };
   }, [user]);
 
-  // Safety fallback if a shared teacher invite is revoked while viewing that shared Storage
+  // Tự động quay về kho riêng nếu lời mời Giáo viên bị thu hồi trong lúc đang xem kho chung
   useEffect(() => {
     if (!user || !receivedInvitesLoaded) return;
     if (activeStorageUid && activeStorageUid !== user.uid) {
@@ -340,7 +364,7 @@ export default function App() {
     }
   }, [activeStorageUid, receivedInvites, receivedInvitesLoaded, user]);
 
-  // Subscribe to currently selected Firestore Storage (own Storage OR accepted shared Teacher Storage)
+  // Lắng nghe dữ liệu Firestore của kho đang chọn (kho riêng hoặc kho chung của Giáo viên)
   useEffect(() => {
     if (!user || !targetStorageUid) return;
     let active = true;
@@ -390,7 +414,7 @@ export default function App() {
     };
   }, [targetStorageUid, user]);
 
-  // Sync dark mode & lang on <html>
+  // Đồng bộ chế độ sáng/tối và ngôn ngữ lên thẻ <html>
   useEffect(() => {
     const theme = storage?.settings.theme || 'light';
     const lang = storage?.settings.lang || 'vi';
@@ -398,6 +422,7 @@ export default function App() {
     document.documentElement.lang = lang;
   }, [storage?.settings.theme, storage?.settings.lang]);
 
+  // PHẦN 3: Các hàm xử lý nghiệp vụ Storage, nhận diện khuôn mặt, ngữ cảnh đồ vật & đồng bộ Trợ lý nền
   const appendActivity = useCallback(
     async (actor: string, action: string, detail: string) => {
       if (!user || !targetStorageUid) return;
@@ -527,17 +552,19 @@ export default function App() {
   );
 
   const handleAddStudentByName = useCallback(
-    async (name: string): Promise<StudentProfile> => {
+    async (name: string, phoneNumber?: string): Promise<StudentProfile> => {
       if (!user || !targetStorageUid) throw new Error('Not authenticated');
+      const cleanPhone = sanitizePhoneNumber(phoneNumber);
       const created = createNewStudent(name, {
         className: storageRef.current?.settings.className || 'Nhóm 1',
+        phoneNumber: cleanPhone,
       });
       await createStudentDoc(targetStorageUid, created);
       setSelectedStudentId(created.id);
       await appendActivity(
         user.displayName || 'Người dùng',
         'Thêm hồ sơ vào Storage',
-        `${created.name} (${created.id})`
+        cleanPhone ? `${created.name} (${created.id}) · SĐT: ${cleanPhone}` : `${created.name} (${created.id})`
       );
       return created;
     },
@@ -1043,6 +1070,106 @@ export default function App() {
     [appendActivity, targetStorageUid, user]
   );
 
+  const handleTriggerTicAlert = useCallback(
+    async (
+      student: StudentProfile | null,
+      studentName: string,
+      messageVi: string,
+      sei: number
+    ) => {
+      const targetStudent = student || storageRef.current?.students[0] || null;
+      const nowIso = new Date().toISOString();
+      const todayKey = nowIso.slice(0, 10);
+      const safeName = (targetStudent?.name || studentName || 'Học sinh').slice(0, 64);
+      const savedPhone = extractDialablePhone(targetStudent?.phoneNumber);
+      const alert: AlertRecord = {
+        id: `ALT_TIC_${Date.now()}_${targetStudent?.id || 'ANON'}`.slice(0, 64),
+        studentId: (targetStudent?.id || 'ANON').slice(0, 32),
+        studentName: safeName,
+        type: 'TIC_PATTERN',
+        level: 2,
+        episodeMilestone: 1,
+        message: messageVi.slice(0, 300),
+        sei: Math.round(sei),
+        timestamp: nowIso,
+        seen: false,
+      };
+      setToastAlert(alert);
+
+      const initialSmsBody = buildTicSmsBody(safeName, alert.message);
+      const initialSmsUri = buildSmsActionUri(savedPhone, initialSmsBody);
+      const initialTelUri =
+        buildTelActionUri(TIC_EMERGENCY_CALL_NUMBER) || `tel:${TIC_EMERGENCY_CALL_NUMBER}`;
+      setTicDispatchStatus({
+        gatewayConfigured: false,
+        smsStatus: savedPhone ? 'sending' : 'missing_student_phone',
+        callStatus: 'dialing',
+        studentName: safeName,
+        studentPhoneDisplay: savedPhone,
+        callTargetDisplay: TIC_EMERGENCY_CALL_NUMBER,
+        smsUri: initialSmsUri,
+        telUri: initialTelUri,
+        statusSummaryVi: savedPhone
+          ? `Đang gửi tin nhắn tới ${savedPhone} và gọi về ${TIC_EMERGENCY_CALL_NUMBER}...`
+          : `Chưa có SĐT cá nhân trong Storage — đang gọi về ${TIC_EMERGENCY_CALL_NUMBER}...`,
+        statusSummaryEn: savedPhone
+          ? `Sending SMS to ${savedPhone} and calling ${TIC_EMERGENCY_CALL_NUMBER}...`
+          : `No personal phone in Storage — calling ${TIC_EMERGENCY_CALL_NUMBER}...`,
+      });
+
+      window.setTimeout(() => {
+        setToastAlert((cur) => (cur?.id === alert.id ? null : cur));
+      }, 14000);
+
+      const dispatchPromise = dispatchTicSmsAndCall({
+        studentId: targetStudent?.id,
+        studentName: safeName,
+        studentPhone: savedPhone,
+        messageVi: alert.message,
+      }).then(async (dispatchResult) => {
+        setTicDispatchStatus(dispatchResult);
+        if (user && targetStorageUid && targetStudent) {
+          await appendActivity(
+            targetStudent.name,
+            `Thông báo SMS & gọi ${TIC_EMERGENCY_CALL_NUMBER}`,
+            dispatchResult.statusSummaryVi
+          );
+        }
+      });
+
+      if (!user || !targetStorageUid || !targetStudent) {
+        await dispatchPromise;
+        return;
+      }
+      const alreadyLoggedToday = (storageRef.current?.alerts || []).some(
+        (a) =>
+          a.type === 'TIC_PATTERN' &&
+          a.studentId === targetStudent.id &&
+          String(a.timestamp || '').startsWith(todayKey)
+      );
+      await saveAlertDoc(targetStorageUid, alert);
+      if (!alreadyLoggedToday) {
+        const latestStudent =
+          storageRef.current?.students.find((s) => s.id === targetStudent.id) || targetStudent;
+        const updatedStudent: StudentProfile = {
+          ...latestStudent,
+          stats: {
+            ...latestStudent.stats,
+            ticPatternDays: (latestStudent.stats.ticPatternDays || 0) + 1,
+          },
+        };
+        await updateStudentStatsAndHabits(targetStorageUid, updatedStudent);
+      }
+      await appendActivity(
+        targetStudent.name,
+        'Thông báo màu vàng: Có dấu hiệu bệnh tic (4–5 phút)',
+        alert.message
+      );
+      await dispatchPromise;
+    },
+    [appendActivity, targetStorageUid, user]
+  );
+
   const handleCommitMultiSessions = useCallback(
     async (items: MultiCommitItem[]) => {
       if (!user || !targetStorageUid || items.length === 0) return;
@@ -1232,7 +1359,7 @@ export default function App() {
     [appendActivity, targetStorageUid, user]
   );
 
-  // Silent background evaluation whenever Storage data changes (debounced)
+  // Tự động chạy đánh giá ngầm sau 2.5 giây khi dữ liệu Storage có thay đổi
   const storageEvalFingerprint = storage
     ? `${computeGlobalEvalSignature(storage)}|${storage.students
         .map((s) => `${s.id}:${s.stats.sessions}:${s.stats.totalDistractions}:${s.stats.avgSei}`)
@@ -1247,7 +1374,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [storageEvalFingerprint, syncBotEvaluations, user]);
 
-  // Silent periodic background sweep every 25s while signed in
+  // Quét đánh giá ngầm định kỳ mỗi 25 giây khi người dùng đang đăng nhập
   useEffect(() => {
     if (!user) return;
     const intervalId = window.setInterval(() => {
@@ -1336,7 +1463,7 @@ export default function App() {
     [user?.uid]
   );
 
-  // Auth loading state
+  // PHẦN 4: Xử lý trạng thái tải / cổng đăng nhập / lỗi kết nối
   if (authLoading) {
     return (
       <div className="min-h-dvh flex items-center justify-center p-6">
@@ -1347,7 +1474,7 @@ export default function App() {
     );
   }
 
-  // Mandatory Google Sign-In Gate
+  // Cổng đăng nhập Google bắt buộc trước khi vào bảng điều khiển
   if (!user) {
     return (
       <>
@@ -1377,7 +1504,7 @@ export default function App() {
         readableError = `Không thể đồng bộ Storage (${parsed.operationType}): ${parsed.error}`;
       }
     } catch {
-      // Keep plain message
+      // Giữ nguyên chuỗi lỗi gốc nếu không phải JSON
     }
 
     return (
@@ -1448,9 +1575,10 @@ export default function App() {
   const activePresetClass =
     WALLPAPER_PRESETS.find((p) => p.id === wallpaperPrefs.presetId)?.previewClass || '';
 
+  // PHẦN 5: Bố cục chính — Hình nền, thông báo nổi, thanh bên Desktop, tiêu đề và điều hướng Mobile
   return (
     <div className="min-h-dvh flex flex-col lg:flex-row relative">
-      {/* Custom Website Wallpaper + Readability Scrim + Ambient Aurora Layer */}
+      {/* Mục 5.1: Lớp nền tùy chỉnh, lớp phủ làm dịu chữ và cực quang chuyển động */}
       <div aria-hidden="true" className="fixed inset-0 -z-20 overflow-hidden pointer-events-none no-print">
         {wallpaperPrefs.imageDataUrl ? (
           <>
@@ -1481,7 +1609,7 @@ export default function App() {
         )}
       </div>
 
-      {/* Global 5-Episode Floating Glass Toast Notification */}
+      {/* Mục 5.2: Thẻ thông báo nổi (màu vàng cho dấu hiệu bệnh Tic 4–5 phút, màu đỏ cho mốc 5 lần mất TT) */}
       <AnimatePresence>
         {toastAlert && (
           <motion.div
@@ -1489,23 +1617,84 @@ export default function App() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -18, scale: 0.96 }}
             transition={{ type: 'spring', stiffness: 360, damping: 28 }}
-            className="fixed top-4 right-4 left-4 sm:left-auto sm:max-w-md z-50 glass-panel rounded-2xl p-4 border-rose-400/70 bg-rose-50/90 dark:bg-rose-950/85 shadow-2xl no-print"
+            className={`fixed top-4 right-4 left-4 sm:left-auto sm:max-w-md z-50 glass-panel rounded-2xl p-4 shadow-2xl no-print ${
+              toastAlert.type === 'TIC_PATTERN'
+                ? 'border-2 border-yellow-400 bg-yellow-100/95 dark:bg-yellow-950/90'
+                : 'border-rose-400/70 bg-rose-50/90 dark:bg-rose-950/85'
+            }`}
           >
             <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  toastAlert.type === 'TIC_PATTERN'
+                    ? 'bg-yellow-400 text-slate-950'
+                    : 'bg-rose-600 text-white'
+                }`}
+              >
                 <Bell className="w-4 h-4" />
               </div>
               <div className="flex-1 min-w-0 space-y-1">
-                <div className="text-xs font-bold text-rose-700 dark:text-rose-300 font-mono">
-                  {tr(
-                    lang,
-                    `THÔNG BÁO MỐC #${toastAlert.episodeMilestone} · ${toastAlert.studentName}`,
-                    `MILESTONE #${toastAlert.episodeMilestone} ALERT · ${toastAlert.studentName}`
-                  )}
+                <div
+                  className={`text-xs font-bold font-mono ${
+                    toastAlert.type === 'TIC_PATTERN'
+                      ? 'text-yellow-800 dark:text-yellow-300'
+                      : 'text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {toastAlert.type === 'TIC_PATTERN'
+                    ? tr(
+                        lang,
+                        `CÓ DẤU HIỆU BỆNH TIC (4–5 PHÚT) · ${toastAlert.studentName}`,
+                        `POSSIBLE TIC SIGNS (4–5 MIN) · ${toastAlert.studentName}`
+                      )
+                    : tr(
+                        lang,
+                        `THÔNG BÁO MỐC #${toastAlert.episodeMilestone} · ${toastAlert.studentName}`,
+                        `MILESTONE #${toastAlert.episodeMilestone} ALERT · ${toastAlert.studentName}`
+                      )}
                 </div>
                 <p className="text-xs sm:text-sm font-medium text-slate-900 dark:text-slate-100">
                   {toastAlert.message}
                 </p>
+                {toastAlert.type === 'TIC_PATTERN' && ticDispatchStatus && (
+                  <div className="pt-1.5 space-y-1.5 border-t border-yellow-500/30">
+                    <p className="text-[11px] font-semibold text-yellow-900 dark:text-yellow-200">
+                      {lang === 'vi'
+                        ? ticDispatchStatus.statusSummaryVi
+                        : ticDispatchStatus.statusSummaryEn}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {ticDispatchStatus.smsUri && ticDispatchStatus.studentPhoneDisplay && (
+                        <a
+                          href={ticDispatchStatus.smsUri}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[11px] font-bold transition-colors"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>
+                            {tr(
+                              lang,
+                              `Nhắn SMS (${ticDispatchStatus.studentPhoneDisplay})`,
+                              `SMS (${ticDispatchStatus.studentPhoneDisplay})`
+                            )}
+                          </span>
+                        </a>
+                      )}
+                      <a
+                        href={ticDispatchStatus.telUri || `tel:${TIC_EMERGENCY_CALL_NUMBER}`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition-colors"
+                      >
+                        <PhoneCall className="w-3.5 h-3.5" />
+                        <span>
+                          {tr(
+                            lang,
+                            `Gọi ngay ${TIC_EMERGENCY_CALL_NUMBER}`,
+                            `Call ${TIC_EMERGENCY_CALL_NUMBER}`
+                          )}
+                        </span>
+                      </a>
+                    </div>
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -1522,7 +1711,7 @@ export default function App() {
 
       <StatusToastBanner notice={statusNotice} onDismiss={() => setStatusNotice(null)} />
 
-      {/* Desktop Collapsible SaaS Sidebar */}
+      {/* Mục 5.3: Thanh điều hướng bên trái có thể thu gọn trên Desktop */}
       <motion.aside
         animate={reducedMotion ? undefined : { width: sidebarCollapsed ? 84 : 264 }}
         transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
@@ -1531,7 +1720,7 @@ export default function App() {
         }`}
       >
         <div className="space-y-4 overflow-y-auto pr-0.5">
-          {/* Brand Logo & Collapse Toggle */}
+          {/* Logo thương hiệu & nút thu gọn thanh bên */}
           <div className={`px-1 pt-1 flex items-center ${sidebarCollapsed ? 'justify-center' : 'justify-between gap-2'}`}>
             <button
               type="button"
@@ -1561,7 +1750,7 @@ export default function App() {
                   try {
                     window.localStorage.setItem('focuschange-sidebar-collapsed', '1');
                   } catch {
-                    // ignore
+                    // Bỏ qua nếu trình duyệt chặn localStorage
                   }
                 }}
                 aria-label={tr(lang, 'Thu gọn thanh bên', 'Collapse sidebar')}
@@ -1582,7 +1771,7 @@ export default function App() {
                   try {
                     window.localStorage.setItem('focuschange-sidebar-collapsed', '0');
                   } catch {
-                    // ignore
+                    // Bỏ qua nếu trình duyệt chặn localStorage
                   }
                 }}
                 aria-label={tr(lang, 'Mở rộng thanh bên', 'Expand sidebar')}
@@ -1594,7 +1783,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Primary Navigation */}
+          {/* Danh sách mục điều hướng chính */}
           <nav className="space-y-1">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -1636,7 +1825,7 @@ export default function App() {
             })}
           </nav>
 
-          {/* Shared Storage Switcher in Sidebar */}
+          {/* Bộ chuyển nhanh giữa kho riêng và kho chung được mời Giáo viên */}
           {activeSharedInvites.length > 0 && !sidebarCollapsed && (
             <div className="glass-subtle rounded-2xl p-2.5 space-y-1.5">
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1">
@@ -1673,7 +1862,7 @@ export default function App() {
         </div>
 
         <div className="space-y-2.5 pt-3 border-t border-slate-200/70 dark:border-white/10">
-          {/* Signed-in Google Profile Strip */}
+          {/* Thông tin tài khoản Google đang đăng nhập */}
           <div className={`glass-subtle rounded-2xl p-2 flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-2.5'}`}>
             {user.photoURL ? (
               <img
@@ -1770,9 +1959,9 @@ export default function App() {
         </div>
       </motion.aside>
 
-      {/* Main Column */}
+      {/* Mục 5.4: Cột nội dung chính, thanh tiêu đề và các màn hình con */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Desktop 3-Zone Top Header & Mobile Compact Header */}
+        {/* Thanh tiêu đề trên cùng (Desktop 3 vùng / Mobile thu gọn) */}
         <header className="sticky top-0 z-30 no-print px-4 pt-3 lg:pt-4">
           <div className="glass-panel rounded-2xl px-4 sm:px-5 h-14 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
@@ -1843,7 +2032,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Mobile Secondary Drawer */}
+          {/* Ngăn kéo menu mở rộng trên Mobile */}
           {mobileMenuOpen && (
             <div className="lg:hidden mt-2 glass-panel rounded-2xl p-3 space-y-1">
               <div className="px-3 py-2 mb-1 rounded-xl glass-subtle flex items-center justify-between gap-2">
@@ -1949,9 +2138,9 @@ export default function App() {
           )}
         </header>
 
-        {/* Main Scrollable Content */}
+        {/* Vùng nội dung chính có thanh cuộn */}
         <main className="flex-1 p-4 sm:p-6 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto space-y-4">
-          {/* Pending Gmail Teacher Invitations Banner */}
+          {/* Dải thông báo lời mời Giáo viên qua Gmail đang chờ xác nhận */}
           {pendingInvites.length > 0 && (
             <div className="glass-panel rounded-2xl p-4 border border-amber-400/60 space-y-2.5 no-print">
               {pendingInvites.map((inv) => (
@@ -1999,7 +2188,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Active Shared Teacher Context Strip */}
+          {/* Dải hiển thị ngữ cảnh khi đang xem kho chung với vai trò Giáo viên */}
           {currentRole === 'teacher' && activeSharedInvite && (
             <div className="glass-subtle rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border border-emerald-400/50 no-print">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-emerald-700 dark:text-emerald-300">
@@ -2035,6 +2224,8 @@ export default function App() {
                 onEnrichFaceSignature={handleEnrichFaceSignature}
                 onTriggerFiveEpisodeAlert={handleTriggerFiveEpisodeAlert}
                 onTriggerObjectDistractionAlert={handleTriggerObjectDistractionAlert}
+                onTriggerTicAlert={handleTriggerTicAlert}
+                ticDispatchStatus={ticDispatchStatus}
                 onUpsertObjectDetection={handleUpsertObjectDetection}
                 onMarkObjectsExited={handleMarkObjectsExited}
                 onCommitMultiSessions={handleCommitMultiSessions}
@@ -2066,8 +2257,8 @@ export default function App() {
                       userDisplayName={userDisplayName}
                       onNavigate={setActiveTab}
                       onOpenShare={() => setShareOpen(true)}
-                      onAddStudent={async (name) => {
-                        await handleAddStudentByName(name);
+                      onAddStudent={async (name, phoneNumber) => {
+                        await handleAddStudentByName(name, phoneNumber);
                       }}
                     />
                   )}
@@ -2158,7 +2349,7 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Bottom Thumb Navigation */}
+      {/* Thanh điều hướng cố định dưới đáy màn hình Mobile */}
       <nav
         aria-label="Mobile Navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 glass-panel border-t border-white/50 dark:border-white/10 h-16 px-2 grid grid-cols-5 items-center no-print"

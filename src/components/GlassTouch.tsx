@@ -1,5 +1,14 @@
+/**
+ * TỆP: src/components/GlassTouch.tsx
+ * VAI TRÒ: Cung cấp nút bấm GlassButton (có hiệu ứng gợn sóng khi chạm) và khung GlassCard.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Kiểu dữ liệu và bảng màu cho từng biến thể nút
+ *   - PHẦN 2: Thành phần nút GlassButton với hiệu ứng ripple
+ *   - PHẦN 3: Thành phần khung GlassCard
+ */
 import { useState, type ButtonHTMLAttributes, type MouseEvent, type ReactNode } from 'react';
 
+// PHẦN 1: Kiểu dữ liệu và bảng màu cho từng biến thể nút
 interface Ripple {
   id: number;
   x: number;
@@ -35,6 +44,7 @@ const VARIANT_CLASSES: Record<GlassButtonVariant, string> = {
     'bg-[#EF4444] hover:bg-[#DC2626] text-white border border-rose-400/40 shadow-md shadow-rose-500/20',
 };
 
+// PHẦN 2: Thành phần nút GlassButton với hiệu ứng ripple
 export function GlassButton({
   children,
   onClick,
@@ -49,6 +59,7 @@ export function GlassButton({
 }: GlassButtonProps) {
   const [ripples, setRipples] = useState<Ripple[]>([]);
 
+  // Tính tọa độ tâm gợn sóng tại vị trí con trỏ và tự dọn sau 520ms
   const handleMouseDown = (e: MouseEvent<HTMLButtonElement>) => {
     onMouseDown?.(e);
     if (disabled) return;
@@ -93,6 +104,7 @@ export function GlassButton({
   );
 }
 
+// PHẦN 3: Thành phần khung GlassCard
 interface GlassCardProps {
   children: ReactNode;
   className?: string;

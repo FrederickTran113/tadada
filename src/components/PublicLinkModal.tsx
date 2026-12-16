@@ -1,3 +1,11 @@
+/**
+ * TỆP: src/components/PublicLinkModal.tsx
+ * VAI TRÒ: Hộp thoại xuất Link Public cho máy tính và mã QR cho điện thoại/máy tính bảng.
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Khai báo Props, state QR & kiểm tra kết nối link public
+ *   - PHẦN 2: Sinh mã QR, sao chép liên kết, tải ảnh QR và chia sẻ hệ thống
+ *   - PHẦN 3: Giao diện thẻ Link Public, khung QR và hướng dẫn truy cập đa thiết bị
+ */
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
@@ -20,6 +28,7 @@ import { tr } from '../lib/i18n';
 import { ModalShell } from './DashboardPrimitives';
 import { GlassButton } from './GlassTouch';
 
+// PHẦN 1: Khai báo Props, state QR & kiểm tra kết nối link public
 interface PublicLinkModalProps {
   open: boolean;
   onClose: () => void;
@@ -58,6 +67,7 @@ export function PublicLinkModal({ open, onClose, publicUrl, lang }: PublicLinkMo
     }
   };
 
+  // PHẦN 2: Sinh mã QR, sao chép liên kết, tải ảnh QR và chia sẻ hệ thống
   useEffect(() => {
     if (!open || !normalizedUrl) return;
     QRCode.toDataURL(normalizedUrl, {
@@ -89,7 +99,7 @@ export function PublicLinkModal({ open, onClose, publicUrl, lang }: PublicLinkMo
           setCopied(true);
           setTimeout(() => setCopied(false), 2400);
         } catch {
-          // ignore
+          // Bỏ qua nếu trình duyệt chặn thao tác sao chép dự phòng
         }
       }
     }
@@ -121,10 +131,11 @@ export function PublicLinkModal({ open, onClose, publicUrl, lang }: PublicLinkMo
         url: normalizedUrl,
       });
     } catch {
-      // User dismissed share sheet
+      // Người dùng tự đóng bảng chia sẻ của trình duyệt
     }
   };
 
+  // PHẦN 3: Giao diện thẻ Link Public, khung QR và hướng dẫn truy cập đa thiết bị
   return (
     <ModalShell open={open} onClose={onClose} maxWidth="max-w-2xl">
       <div className="max-h-[82dvh] overflow-y-auto space-y-5 pr-1">
@@ -147,7 +158,7 @@ export function PublicLinkModal({ open, onClose, publicUrl, lang }: PublicLinkMo
           </GlassButton>
         </div>
 
-        {/* Dedicated PC Public Link Card */}
+        {/* Mục 3.1: Thẻ Link Public dành riêng cho máy tính */}
         <div className="glass-subtle rounded-2xl p-4 sm:p-5 space-y-3 border border-blue-500/25">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-bold">
@@ -226,7 +237,7 @@ export function PublicLinkModal({ open, onClose, publicUrl, lang }: PublicLinkMo
           </div>
         </div>
 
-        {/* High-contrast QR Code Card */}
+        {/* Mục 3.2: Thẻ mã QR độ tương phản cao và hướng dẫn quét */}
         <div className="glass-subtle rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row items-center gap-5">
           <div className="shrink-0 flex flex-col items-center gap-2.5">
             <div className="bg-white p-3 rounded-2xl shadow-md border border-slate-200">

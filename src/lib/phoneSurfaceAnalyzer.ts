@@ -1,5 +1,23 @@
+/**
+ * ============================================================================
+ * TỆP: src/lib/phoneSurfaceAnalyzer.ts
+ * VAI TRÒ: Bộ phân tích cấu trúc bề mặt ROI phân biệt Điện thoại (mặt trước/sau),
+ *          Máy tính cầm tay và Khối Rubik 3x3
+ * CẤU TRÚC CÁC PHẦN:
+ *   - PHẦN 1: Kiểu dữ liệu bề mặt & hàm phụ trợ kiểm tra pixel da người
+ *   - PHẦN 2: Phân tích lưới màu Rubik & lưới phím bấm Máy tính cầm tay
+ *   - PHẦN 3: Phân tích màn hình mặt trước & cụm camera mặt sau Điện thoại
+ * ============================================================================
+ */
+
+// ============================================================================
+// PHẦN 1: KIỂU DỮ LIỆU BỀ MẶT & HÀM PHỤ TRỢ KIỂM TRA PIXEL DA NGƯỜI
+// ============================================================================
+
+/** Phía bề mặt của điện thoại khi nhận diện được */
 export type PhoneSurfaceSide = 'front' | 'back' | 'unknown';
 
+/** Kết quả chấm điểm bề mặt vật thể trong vùng ROI */
 export interface PhoneSurfaceAnalysis {
   isPhoneAspect: boolean;
   isRubikAspect: boolean;
@@ -14,6 +32,7 @@ export interface PhoneSurfaceAnalysis {
   reason: string;
 }
 
+/** Kiểm tra pixel có mang sắc tố da người (dùng để chống nhận diện nhầm mặt/tay thành máy tính/điện thoại) */
 export function isSurfaceSkinPixel(r: number, g: number, b: number): boolean {
   if (r <= 68 || g <= 32 || b <= 16) return false;
   const maxC = Math.max(r, g, b);
@@ -24,6 +43,7 @@ export function isSurfaceSkinPixel(r: number, g: number, b: number): boolean {
 
 let probeCanvas: HTMLCanvasElement | null = null;
 
+/** Trả về canvas 64x64 dùng lại để trích mẫu bề mặt ROI */
 function getProbeCanvas(): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
   if (!probeCanvas) {
@@ -32,11 +52,16 @@ function getProbeCanvas(): HTMLCanvasElement | null {
   return probeCanvas;
 }
 
+// ============================================================================
+// PHẦN 2: PHÂN TÍCH LƯỚI MÀU RUBIK & LƯỚI PHÍM BẤM MÁY TÍNH CẦM TAY
+// ============================================================================
+
 /**
- * Analyzes an ROI on a video frame or image canvas to distinguish with visual evidence:
- * 1) Smartphone Front Screen (large coherent touchscreen + slim dark bezel + smooth UI/glossy surface)
- * 2) Smartphone Back / Case (corner camera-lens cluster + dark lens cavities + flash glint + smooth lower back body)
- * 3) Handheld Calculator (periodic multi-row/column physical keycap grid in lower half + compact upper LCD window)
+ * Phân tích một vùng ROI trên khung hình video hoặc ảnh để phân biệt bằng chứng thị giác:
+ * 1) Mặt trước Điện thoại (màn hình cảm ứng lớn + viền tối mỏng + giao diện mượt)
+ * 2) Mặt sau / Ốp lưng Điện thoại (cụm camera góc + hốc ống kính tối + đèn flash + lưng máy mịn)
+ * 3) Máy tính cầm tay (lưới phím vật lý lặp theo hàng/cột + ô LCD nhỏ gọn phía trên)
+ * 4) Khối Rubik (các cụm màu sticker chuẩn phân bố theo lưới 3x3 và rãnh đen)
  */
 export function analyzePhoneSurfaceSignals(
   source: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement,
@@ -132,12 +157,12 @@ export function analyzePhoneSurfaceSignals(
   const centerSkinRatio = innerCenterSkinPx / Math.max(1, centerSkinChecked);
   const skinRatio = Number(Math.max(overallSkinRatio, centerSkinRatio * 0.96).toFixed(3));
 
-  // 0. Rubik's Cube Color-Grid & Multi-Hue Sticker Detection (runs for compact/square cube aspects)
+  // Mục 2.1: Nhận diện lưới màu & cụm ô sticker khối Rubik (áp dụng cho khung hình vuông/gần vuông)
   let rubikScore = 0;
   const rubikEvidence: string[] = [];
   if (isRubikAspect) {
-    // Classify inner 48x48 pixels [8..55] into 7 Rubik sticker/groove buckets:
-    // 0: Red, 1: Orange, 2: Yellow, 3: Green, 4: Blue, 5: White, 6: Dark groove, -1: Other/skin/neutral
+    // Phân nhóm các pixel vùng trong [8..55] vào 7 nhóm màu Rubik/rãnh đen:
+    // 0: Đỏ, 1: Cam, 2: Vàng, 3: Xanh lá, 4: Xanh dương, 5: Trắng, 6: Rãnh đen, -1: Khác/da tay
     const bucketGrid = new Int8Array(S * S).fill(-1);
     const globalCounts = new Int32Array(7);
     let innerPixels = 0;
@@ -170,15 +195,15 @@ export function analyzePhoneSurfaceSignals(
             hue = ((r - g) / delta + 4) * 60;
           }
           if ((hue < 13 || hue >= 338) && sat >= 0.42) {
-            bucket = 0; // Red
+            bucket = 0; // Đỏ
           } else if (hue >= 13 && hue < 34 && sat >= 0.50 && val >= 0.34) {
-            bucket = 1; // Vivid Orange (high-S threshold avoids pale skin)
+            bucket = 1; // Cam đậm (ngưỡng S cao để tránh trùng da người nhạt)
           } else if (hue >= 34 && hue < 72 && sat >= 0.42 && val >= 0.36) {
-            bucket = 2; // Yellow
+            bucket = 2; // Vàng
           } else if (hue >= 72 && hue < 168 && sat >= 0.32) {
-            bucket = 3; // Green
+            bucket = 3; // Xanh lá
           } else if (hue >= 168 && hue < 258 && sat >= 0.34) {
-            bucket = 4; // Blue
+            bucket = 4; // Xanh dương
           }
         }
         bucketGrid[idx] = bucket;
@@ -187,7 +212,7 @@ export function analyzePhoneSurfaceSignals(
       }
     }
 
-    // Divide [8..55] into 6x6 cells (8x8 px each) to verify compact solid sticker tiles
+    // Chia lưới [8..55] thành 6x6 ô (mỗi ô 8x8 px) để xác minh các miếng sticker đồng nhất
     let solidTileCount = 0;
     let solidWhiteTiles = 0;
     const solidVividHues = new Set<number>();
@@ -210,7 +235,7 @@ export function analyzePhoneSurfaceSignals(
             bestBucket = b;
           }
         }
-        // At least 42% (27/64 px) uniform sticker color inside the tile
+        // Yêu cầu ít nhất 42% (27/64 px) cùng màu sticker trong một ô
         if (bestBucket >= 0 && bestCnt >= 27) {
           solidTileCount += 1;
           if (bestBucket <= 4) solidVividHues.add(bestBucket);
@@ -219,7 +244,7 @@ export function analyzePhoneSurfaceSignals(
       }
     }
 
-    // Measure sharp orthogonal color transitions (3x3 tile borders & black plastic gridlines)
+    // Đo độ chuyển màu sắc nét theo trục dọc/ngang (biên các ô 3x3 và rãnh nhựa đen)
     const rowColorJump = new Float32Array(48);
     const colColorJump = new Float32Array(48);
     let strongColorEdges = 0;
@@ -267,7 +292,7 @@ export function analyzePhoneSurfaceSignals(
     const blackGrooveRatio = globalCounts[6] / Math.max(1, innerPixels);
     const colorEdgeRatio = strongColorEdges / Math.max(1, innerPixels);
 
-    // Require non-skin color proof (green/blue/yellow or 3+ solid hues) so empty hands never falsely trigger
+    // Yêu cầu có bằng chứng màu phi-da-người (xanh lá/xanh dương/vàng hoặc từ 3 màu khối trở lên) để tay không bao giờ bị báo nhầm Rubik
     const hasNonSkinSolidHue =
       solidVividHues.has(2) || solidVividHues.has(3) || solidVividHues.has(4);
     const hasMultiHueProof =
@@ -301,10 +326,10 @@ export function analyzePhoneSurfaceSignals(
     rubikScore = Number(Math.min(0.96, Math.max(0, rubikScore)).toFixed(3));
   }
 
-  // 2. Multi-Orientation Handheld Calculator Keypad & Compact LCD Visual Analyzer
-  // Evaluates repeating physical keycap lattice (dual polarity: light-on-dark OR dark-on-light),
-  // row/column button oscillations, accent function keys (AC/DEL/SHIFT/ON), and compact LCD window
-  // across portrait, landscape, upside-down, and close-up hand-crop orientations.
+  // Mục 2.2: Bộ phân tích bàn phím máy tính cầm tay đa hướng & cửa sổ LCD gọn
+  // Đánh giá lưới phím vật lý lặp đều (cả hai cực: phím sáng trên nền tối HOẶC phím tối trên nền sáng),
+  // dao động hàng/cột nút bấm, phím chức năng nổi bật (AC/DEL/SHIFT/ON) và màn hình LCD nhỏ
+  // trên đủ mọi góc cầm dọc, ngang, lộn ngược và cận cảnh bàn tay.
   let calculatorScore = 0;
   let bestKeypadEdgeRatio = 0;
   const calcEvidence: string[] = [];
@@ -323,7 +348,7 @@ export function analyzePhoneSurfaceSignals(
       return peaks;
     };
 
-    // Detect small isolated saturated accent keys (red/orange/blue/pink AC, DEL, SHIFT, ALPHA)
+    // Phát hiện các phím chức năng màu nhấn nhỏ (đỏ/cam/xanh/hồng như AC, DEL, SHIFT, ALPHA)
     let accentKeyPixels = 0;
     let neutralBodyOrKeyPixels = 0;
     const totalCheckPx = 48 * 48;
@@ -359,15 +384,15 @@ export function analyzePhoneSurfaceSignals(
     }
 
     const splits: CalcSplitRegion[] = [
-      // Standard upright calculator (top LCD + lower keypad)
+      // Máy tính cầm tay dựng thẳng chuẩn (LCD trên + bàn phím dưới)
       { kx0: 8, ky0: 25, kx1: 55, ky1: 57, lx0: 9, ly0: 7, lx1: 54, ly1: 23 },
-      // Upside-down calculator
+      // Máy tính cầm ngược đầu
       { kx0: 8, ky0: 7, kx1: 55, ky1: 39, lx0: 9, ly0: 41, lx1: 54, ly1: 57 },
-      // Landscape / tilted left-LCD + right-keypad
+      // Cầm ngang / nghiêng LCD trái + bàn phím phải
       { kx0: 25, ky0: 8, kx1: 57, ky1: 55, lx0: 7, ly0: 9, lx1: 23, ly1: 54 },
-      // Landscape / tilted right-LCD + left-keypad
+      // Cầm ngang / nghiêng LCD phải + bàn phím trái
       { kx0: 7, ky0: 8, kx1: 39, ky1: 55, lx0: 41, ly0: 9, lx1: 57, ly1: 54 },
-      // Close-up hand crop where keypad occupies full ROI
+      // Ảnh cắt cận cảnh bàn phím chiếm trọn vùng ROI
       { kx0: 8, ky0: 8, kx1: 55, ky1: 55 },
     ];
 
@@ -418,7 +443,7 @@ export function analyzePhoneSurfaceSignals(
       const rowPeaks = countOscillationPeaks(rowEnergy, 4.0);
       const colPeaks = countOscillationPeaks(colEnergy, 4.0);
 
-      // Dual-polarity discrete physical keycaps (white keys on dark body OR dark keys on light body)
+      // Kiểm tra các nút phím rời rạc hai cực tính (phím sáng trên thân tối HOẶC phím tối trên thân sáng)
       let brightKeycaps = 0;
       let darkKeycaps = 0;
       for (let y = sp.ky0 + 2; y <= sp.ky1 - 2; y += 4) {
@@ -458,7 +483,7 @@ export function analyzePhoneSurfaceSignals(
         ev.push('physical_keypad_grid');
       }
 
-      // Check paired compact LCD zone when split has LCD coordinates (forehead/skin never qualifies as LCD)
+      // Kiểm tra vùng LCD gọn tương ứng (loại trừ hoàn toàn trán/da mặt vì có tỷ lệ da cao)
       if (
         sp.lx0 !== undefined &&
         sp.ly0 !== undefined &&
@@ -515,7 +540,7 @@ export function analyzePhoneSurfaceSignals(
       }
     }
 
-    // Reject face/palm skin regions: calculators are dark/silver/neutral plastic, never skin interiors
+    // Loại trừ vùng khuôn mặt / lòng bàn tay: máy tính cầm tay là nhựa tối/bạc trung tính, không phải da người
     if (centerSkinRatio >= 0.42 || overallSkinRatio >= 0.46) {
       calculatorScore *= 0.15;
     } else if (centerSkinRatio >= 0.30 || neutralRatio < 0.28) {
@@ -556,7 +581,11 @@ export function analyzePhoneSurfaceSignals(
     };
   }
 
-  // 1. Front Screen vs Whole-Face Statistics (runs when isPhoneAspect)
+  // ============================================================================
+  // PHẦN 3: PHÂN TÍCH MÀN HÌNH MẶT TRƯỚC & CỤM CAMERA MẶT SAU ĐIỆN THOẠI
+  // ============================================================================
+
+  // Mục 3.1: Thống kê độ tương phản vùng màn hình trung tâm so với viền ngoài
   let borderSum = 0;
   let borderCount = 0;
   let innerSum = 0;
@@ -591,7 +620,7 @@ export function analyzePhoneSurfaceSignals(
   }
   const innerStd = Math.sqrt(innerVarSum / Math.max(1, innerCount));
 
-  // 3. Smartphone Front Screen Score (suppressed if physical keypad structure dominates!)
+  // Mục 3.2: Chấm điểm màn hình mặt trước điện thoại (giảm điểm nếu cấu trúc bàn phím vật lý chiếm ưu thế)
   let frontScore = 0;
   const frontEvidence: string[] = [];
   const screenOverBezel = innerMean - borderMean;
@@ -610,7 +639,7 @@ export function analyzePhoneSurfaceSignals(
     frontScore *= 0.42;
   }
 
-  // 4. Back Camera Island / Multi-Lens & Case Score
+  // Mục 3.3: Chấm điểm cụm camera góc / đèn flash & thân lưng máy mặt sau
   const quadrants = [
     { name: 'top-left', x0: 4, y0: 4, x1: 30, y1: 28 },
     { name: 'top-right', x0: 34, y0: 4, x1: 60, y1: 28 },
@@ -715,7 +744,7 @@ export function analyzePhoneSurfaceSignals(
   if (hasBackFlashGlint) backEvidence.push('rear_flash_glint');
   if (smoothCaseBonus > 0) backEvidence.push('smooth_phone_body');
 
-  // Penalize noisy paper pages (lots of uniform fine edges everywhere across the inner body)
+  // Mục 3.4: Giảm điểm đối với trang giấy chữ nhiễu (nhiều nét cạnh mảnh phân bố đều khắp bề mặt)
   const edgeDensity = innerHighContrastEdges / Math.max(1, innerCount);
   if (edgeDensity > 0.36 && bestCornerClusterScore < 0.48 && calculatorScore < 0.48) {
     backScore *= 0.6;
